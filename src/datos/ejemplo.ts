@@ -96,13 +96,20 @@ export function sitiosDeEjemplo(cantidad = 30, semilla = 7): Sitio[] {
       tipo,
     } satisfies Sitio;
 
+    // Uno de cada ocho tiene fecha límite: una garantía por vencer.
+    const apuro = r();
+    const conFecha: Sitio =
+      apuro < 0.12
+        ? { ...comun, venceEl: ["2027-03-12", "2027-03-19", "2027-03-26"][i % 3]! }
+        : comun;
+
     // Dos de cada tres tienen medición de red. De esos, uno de cada seis está
     // enteramente mudo: el caso que la escala NO trata como catástrofe.
     const medido = r();
     if (medido < 0.65) {
       const mudo = r() < 0.16;
       sitios.push({
-        ...comun,
+        ...conFecha,
         diagnostico: {
           total: equipos,
           enLinea: mudo ? 0 : Math.round(equipos * (0.5 + r() * 0.5)),
@@ -110,7 +117,7 @@ export function sitiosDeEjemplo(cantidad = 30, semilla = 7): Sitio[] {
         },
       });
     } else {
-      sitios.push(comun);
+      sitios.push(conFecha);
     }
   }
   return sitios;
@@ -125,8 +132,24 @@ export function sitiosDeEjemplo(cantidad = 30, semilla = 7): Sitio[] {
  * zona no figuran como viajes largos — porque no lo son.
  */
 export const TECNICOS: Tecnico[] = [
-  { id: "T01", nombre: "Cuadrilla sur", hace: ["mantenimiento"], zonas: ["Conurbano", "Pampa"] },
-  { id: "T02", nombre: "Cuadrilla centro", hace: ["mantenimiento"], zonas: ["Centro", "Litoral Norte"] },
+  {
+    id: "T01",
+    nombre: "Cuadrilla sur",
+    hace: ["mantenimiento"],
+    zonas: ["Conurbano", "Pampa"],
+    // Una semana de licencia pedida con un mes de anticipación.
+    noDisponible: ["2027-03-15", "2027-03-16", "2027-03-17", "2027-03-18", "2027-03-19"],
+  },
+  {
+    id: "T02",
+    nombre: "Cuadrilla centro",
+    hace: ["mantenimiento"],
+    zonas: ["Centro", "Litoral Norte"],
+    // Las mañanas las tiene tomadas con obra, así que mantiene de tarde. El
+    // precio es que nunca junta dos en un día, y las escuelas que sólo abren a
+    // la mañana no son para ella: el plan lo dice en vez de agendarlas igual.
+    turnoPorTipo: { mantenimiento: "tarde" },
+  },
   {
     id: "T03",
     nombre: "Cuadrilla de renovaciones",
@@ -139,6 +162,10 @@ export const TECNICOS: Tecnico[] = [
     hace: ["mantenimiento"],
     zonas: ["Litoral Norte"],
     base: { lat: -30.8, lon: -58.3 },
+    // Vive en la zona: para él una tanda de cinco días es normal, no un viaje
+    // tirado a la basura. Con el mínimo general de treinta, cada tanda suya
+    // saldría como problema y taparía los avisos de los que sí viajan.
+    estadiaMinimaEnDias: 5,
   },
 ];
 

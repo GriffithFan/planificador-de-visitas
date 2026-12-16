@@ -10,7 +10,7 @@ import type { Pedido, Plan, Sitio, Visita } from "../src/dominio/tipos.js";
 import { INVARIANTES, reporte, validar } from "../src/validar/invariantes.js";
 import { DEPOSITO, ESCALA_MANTENIMIENTO, ESCALA_RENOVACION } from "../src/datos/ejemplo.js";
 import { planificar } from "../src/planificar/motor.js";
-import { estadiasDe } from "../src/reglas/territorio.js";
+import { PREFERENCIAS, costoDe, estadiasDe, saltosDe } from "../src/reglas/territorio.js";
 
 const sitio = (id: string, equipos: number, p: Partial<Sitio> = {}): Sitio => ({
   id,
@@ -31,11 +31,25 @@ const PEDIDO: Pedido = {
     sitio("G", 25), // 2 días, no comparte
     sitio("TEMPRANO", 2, { abre: ["mañana"] }),
     sitio("OTRA", 2, { zona: "W", lat: -38, lon: -62 }),
+    sitio("VENCE", 2, { venceEl: "2027-03-05" }),
   ],
   tecnicos: [
-    { id: "T01", nombre: "Mantenimiento", hace: ["mantenimiento"], zonas: ["Z", "W"] },
+    {
+      id: "T01",
+      nombre: "Mantenimiento",
+      hace: ["mantenimiento"],
+      zonas: ["Z", "W"],
+      noDisponible: ["2027-03-11"],
+    },
     { id: "T02", nombre: "Renovaciones", hace: ["renovacion"], zonas: ["Z", "W"] },
     { id: "T03", nombre: "Otra provincia", hace: ["mantenimiento"], zonas: ["AJENA"] },
+    {
+      id: "T04",
+      nombre: "Sólo de tarde",
+      hace: ["mantenimiento"],
+      zonas: ["AJENA"],
+      turnoPorTipo: { mantenimiento: "tarde" },
+    },
   ],
   ventana: { desde: "2027-03-01", hasta: "2027-03-19", feriados: ["2027-03-10"] },
   escalas: { mantenimiento: ESCALA_MANTENIMIENTO, renovacion: ESCALA_RENOVACION },
@@ -57,6 +71,7 @@ const visita = (p: Partial<Visita> & Pick<Visita, "sitioId">): Visita => ({
  */
 function plan(visitas: Visita[], sinUbicar?: Plan["sinUbicar"]): Plan {
   const puestos = new Set(visitas.map((v) => v.sitioId));
+  const estadias = estadiasDe({ visitas }, PEDIDO.sitios, () => DEPOSITO);
   return {
     visitas,
     sinUbicar:
@@ -64,7 +79,14 @@ function plan(visitas: Visita[], sinUbicar?: Plan["sinUbicar"]): Plan {
       PEDIDO.sitios
         .filter((s) => !puestos.has(s.id))
         .map((s) => ({ sitioId: s.id, motivo: "a propósito, para este test" })),
-    estadias: estadiasDe({ visitas }, PEDIDO.sitios, () => DEPOSITO),
+    estadias,
+    saltos: saltosDe({ visitas }, PEDIDO.sitios),
+    costo: costoDe(
+      { visitas, estadias },
+      PEDIDO.sitios,
+      () => DEPOSITO,
+      PREFERENCIAS.kmQueJustificanQuedarse,
+    ),
     avisos: [],
   };
 }
@@ -219,7 +241,7 @@ describe("el validador agarra los planes rotos", () => {
         },
       ],
     };
-    expect(rompe(mentiroso, "las estadías declaradas coinciden con las visitas")).toBe(true);
+    expect(rompe(mentiroso, "el resumen del plan sale de las mismas visitas")).toBe(true);
   });
 
   it("descartar un sitio que todavía entraba", () => {
@@ -232,9 +254,58 @@ describe("el validador agarra los planes rotos", () => {
         { sitioId: "G", motivo: "supuestamente no entraba" },
         { sitioId: "TEMPRANO", motivo: "supuestamente no entraba" },
         { sitioId: "OTRA", motivo: "supuestamente no entraba" },
+        { sitioId: "VENCE", motivo: "supuestamente no entraba" },
       ],
     );
     expect(rompe(p, "no se descarta nada que todavía entraba")).toBe(true);
+  });
+
+  it("un trabajo agendado un día que la persona no tiene", () => {
+    const p = plan([visita({ sitioId: "A", desde: "2027-03-11", hasta: "2027-03-11" })]);
+    expect(rompe(p, "nadie trabaja un día que no tiene disponible")).toBe(true);
+  });
+
+  it("una permanencia que salta por encima de un día de licencia", () => {
+    // Del 10 al 12 son tres días de permanencia y el 11 la persona no está.
+    const p = plan([visita({ sitioId: "G", desde: "2027-03-09", hasta: "2027-03-12", dias: 2 })]);
+    expect(rompe(p, "nadie trabaja un día que no tiene disponible")).toBe(true);
+  });
+
+  it("un trabajo en un turno distinto del que esa persona usa para ese tipo", () => {
+    const p = plan([visita({ sitioId: "A", tecnicoId: "T04", turno: "completo" })]);
+    expect(rompe(p, "cada visita respeta el turno fijo de esa persona para ese tipo")).toBe(true);
+  });
+
+  it("un trabajo agendado después de su fecha límite", () => {
+    const p = plan([visita({ sitioId: "VENCE", desde: "2027-03-09", hasta: "2027-03-09" })]);
+    expect(rompe(p, "nada con fecha límite se agenda después de su fecha")).toBe(true);
+  });
+
+  it("un costo que no sale de las visitas del plan", () => {
+    const base = plan([visita({ sitioId: "A" })]);
+    const inflado: Plan = { ...base, costo: { ...base.costo, kmDeViaje: 99_999 } };
+    expect(rompe(inflado, "el resumen del plan sale de las mismas visitas")).toBe(true);
+  });
+
+  it("una lista de saltos que no sale de las visitas del plan", () => {
+    const base = plan([visita({ sitioId: "A" })]);
+    const inventado: Plan = {
+      ...base,
+      saltos: [
+        {
+          tecnicoId: "T01",
+          de: "A",
+          a: "B",
+          zona: "Z",
+          desde: "2027-03-01",
+          hasta: "2027-03-02",
+          km: 12,
+          mismoDia: false,
+          cambiaDeZona: false,
+        },
+      ],
+    };
+    expect(rompe(inventado, "el resumen del plan sale de las mismas visitas")).toBe(true);
   });
 
   it("no se queja de un descarte en una zona a la que la persona nunca fue", () => {
@@ -246,6 +317,7 @@ describe("el validador agarra los planes rotos", () => {
         { sitioId: "G", motivo: "no entraba" },
         { sitioId: "TEMPRANO", motivo: "no entraba" },
         { sitioId: "OTRA", motivo: "no entraba" },
+        { sitioId: "VENCE", motivo: "no entraba" },
       ],
     );
     const malos = validar(PEDIDO, p).filter(

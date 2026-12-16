@@ -62,6 +62,14 @@ export interface Sitio {
   lon: number;
   tipo: TipoDeTrabajo;
   diagnostico?: Diagnostico;
+  /**
+   * Hasta cuándo hay tiempo. Una garantía, un compromiso contractual, un equipo
+   * que se cae de cobertura.
+   *
+   * Es la única cosa que le gana a la ruta: un trabajo que vence manda sobre el
+   * orden por cercanía, porque una multa cuesta más que ochenta kilómetros.
+   */
+  venceEl?: string; // yyyy-mm-dd
 }
 
 /** Quién puede ir. */
@@ -78,6 +86,34 @@ export interface Tecnico {
   zonas: readonly string[];
   /** De dónde sale. Si no se dice, del depósito. */
   base?: Punto;
+  /**
+   * Días en los que esta persona no trabaja: vacaciones, licencia, el día de
+   * taller del vehículo.
+   *
+   * El plan supone que los veintidós hábiles están disponibles, y eso es falso
+   * por lo menos una vez por mes. Un bloque de dos días tampoco puede saltar por
+   * encima de uno de estos días: son dos jornadas seguidas, no dos jornadas.
+   */
+  noDisponible?: readonly string[]; // yyyy-mm-dd
+  /**
+   * Cuántos días corridos conviene que dure SU paso por una zona.
+   *
+   * La preferencia general no alcanza: uno vive en la zona y otro viaja seis
+   * horas. Para el primero una tanda de dos días es normal; para el segundo es
+   * un viaje tirado a la basura, y con un solo número los avisos de uno tapan
+   * los del otro.
+   */
+  estadiaMinimaEnDias?: number;
+  /**
+   * El turno fijo que esta persona le da a cada tipo de trabajo.
+   *
+   * Es un patrón real: la misma cuadrilla hace las obras a la mañana y los
+   * mantenimientos a la tarde, porque la obra necesita el día entero del
+   * edificio y el mantenimiento no. Declararlo permite meter un trabajo de cada
+   * tipo en el mismo día; no declararlo deja que cada sitio use el turno que
+   * tenga libre.
+   */
+  turnoPorTipo?: Readonly<Partial<Record<TipoDeTrabajo, "mañana" | "tarde">>>;
 }
 
 /** Un trabajo ya puesto en el calendario. */
@@ -111,12 +147,57 @@ export interface Estadia {
   kmDesdeLaBase: number;
 }
 
+/**
+ * Un traslado entre dos trabajos consecutivos de la misma persona.
+ *
+ * Es donde se va el combustible y las horas que no se facturan. Un salto largo
+ * **dentro de una zona** casi siempre es un error de ruta: había un sitio más
+ * cerca para hacer ese día. Un salto largo **al cambiar de zona** es otra cosa,
+ * y es legítimo: en la zona anterior ya no quedaba nada, así que hubo que
+ * manejar doscientos cincuenta kilómetros un miércoles. Eso no se evita, se
+ * hace una sola vez.
+ */
+export interface Salto {
+  tecnicoId: string;
+  de: string; // sitioId
+  a: string; // sitioId
+  /** La zona de la que se sale. Si `cambiaDeZona`, la de llegada es otra. */
+  zona: string;
+  /** El día del trabajo de origen y el del de destino. Iguales si es un salto del mismo día. */
+  desde: string;
+  hasta: string;
+  km: number;
+  mismoDia: boolean;
+  cambiaDeZona: boolean;
+}
+
+/**
+ * Lo que el plan cuesta, en las unidades en las que se paga.
+ *
+ * No hay precios acá a propósito: los precios cambian todos los meses y no son
+ * del dominio. Lo que el planificador puede decir sin equivocarse es cuántos
+ * kilómetros se manejan, cuántas noches se duerme afuera y cuántas jornadas se
+ * trabajan. Multiplicarlo por la tarifa del mes es de quien lo paga.
+ */
+export interface Costo {
+  /** Ida desde la base, todos los saltos, y la vuelta. */
+  kmDeViaje: number;
+  /** Noches fuera de la base, contando sólo las zonas lo bastante lejanas. */
+  nochesFuera: number;
+  /** Días con al menos un trabajo. No es lo mismo que la cantidad de visitas. */
+  jornadas: number;
+}
+
 export interface Plan {
   visitas: readonly Visita[];
   /** Los sitios que no entraron, con el motivo. Un plan incompleto se dice, no se esconde. */
   sinUbicar: readonly { sitioId: string; motivo: string }[];
   /** Cuánto duró cada paso por cada zona. Es lo que se mira para saber si el plan hace viajar de más. */
   estadias: readonly Estadia[];
+  /** Cada traslado entre dos trabajos seguidos, con su distancia. */
+  saltos: readonly Salto[];
+  /** El plan en kilómetros, noches y jornadas. */
+  costo: Costo;
   /** Observaciones que no invalidan el plan pero conviene leer antes de mandarlo. */
   avisos: readonly string[];
 }
@@ -178,6 +259,15 @@ export interface Preferencias {
    * sentido y la estadía corta se reporta como problema, no como detalle.
    */
   kmQueJustificanQuedarse: number;
+  /**
+   * Cuántos kilómetros son demasiados para moverse de un día al siguiente.
+   *
+   * Arriba de esto, el día empieza con dos horas de ruta. Se tolera **sólo**
+   * cuando se cambia de zona, porque en la anterior ya no quedaba nada que
+   * hacer; dentro de una misma zona, un salto así quiere decir que el orden de
+   * los días está mal armado.
+   */
+  kmEntreDiasSeguidos: number;
 }
 
 export interface Pedido {

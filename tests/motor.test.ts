@@ -278,7 +278,7 @@ describe("lo que no entra se declara", () => {
 
 describe("el ejemplo sintético", () => {
   it("cumple las invariantes en varios tamaños y semillas", () => {
-    for (const [cantidad, semilla] of [[12, 1], [30, 7], [45, 3], [80, 99], [120, 42]] as const) {
+    for (const [cantidad, semilla] of [[12, 1], [30, 7], [45, 3], [80, 99], [120, 42], [7, 5], [64, 13]] as const) {
       const p = pedidoDeEjemplo(cantidad, semilla);
       const plan = planificar(p);
       const violaciones = validar(p, plan);
@@ -288,5 +288,183 @@ describe("el ejemplo sintético", () => {
       ).toEqual([]);
       expect(plan.visitas.length + plan.sinUbicar.length).toBe(cantidad);
     }
+  });
+});
+
+describe("cada persona tiene su propio calendario", () => {
+  const conLicencia = (noDisponible: string[], sitios: Sitio[]): Pedido => ({
+    ...pedido(sitios, "2027-03-01", "2027-03-05"),
+    tecnicos: [{ ...TODOTERRENO, noDisponible }],
+  });
+
+  it("no agenda nada en un día que la persona no tiene", () => {
+    const p = conLicencia(["2027-03-03"], [sitio("A", 3), sitio("B", 3), sitio("C", 3)]);
+    const plan = planificar(p);
+    expect(plan.visitas.map((v) => v.desde)).not.toContain("2027-03-03");
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("una permanencia de dos días no salta por encima de un día de licencia", () => {
+    // Martes libre: un trabajo de dos días no puede ir lunes-miércoles, son dos
+    // jornadas seguidas y el martes la persona no está.
+    const p = conLicencia(["2027-03-02"], [sitio("LARGO", 25)]);
+    const plan = planificar(p);
+    const largo = plan.visitas.find((v) => v.sitioId === "LARGO");
+    expect(largo?.desde).not.toBe("2027-03-01");
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("los días de licencia no cuentan como tiempo ocioso", () => {
+    const p = conLicencia(["2027-03-04", "2027-03-05"], [sitio("A", 3)]);
+    const plan = planificar(p);
+    // 5 hábiles menos 2 de licencia = 3 suyos, 1 ocupado → 2 libres, no 4.
+    expect(plan.avisos.some((a) => /2 de 3 días hábiles sin trabajo/.test(a))).toBe(true);
+  });
+});
+
+describe("el turno fijo por tipo de trabajo", () => {
+  const conTurnoFijo = (sitios: Sitio[]): Pedido => ({
+    ...pedido(sitios, "2027-03-01", "2027-03-05"),
+    tecnicos: [{ ...TODOTERRENO, turnoPorTipo: { mantenimiento: "tarde" } }],
+  });
+
+  it("manda sobre el turno que el plan hubiera elegido", () => {
+    const plan = planificar(conTurnoFijo([sitio("A", 3)]));
+    // Sin turno fijo sería "completo": el sitio abre los dos turnos.
+    expect(plan.visitas[0]!.turno).toBe("tarde");
+  });
+
+  it("impide juntar dos trabajos del mismo tipo en un día", () => {
+    const p = conTurnoFijo([sitio("A", 3), sitio("B", 3)]);
+    const plan = planificar(p);
+    expect(new Set(plan.visitas.map((v) => v.desde)).size).toBe(2);
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("declara el sitio que abre en el turno contrario en vez de agendarlo igual", () => {
+    const p = conTurnoFijo([sitio("A", 3), sitio("SOLOMAÑANA", 3, { abre: ["mañana"] })]);
+    const plan = planificar(p);
+    expect(plan.visitas.map((v) => v.sitioId)).toEqual(["A"]);
+    expect(plan.sinUbicar[0]!.motivo).toMatch(/hace los trabajos de tipo "mantenimiento" a la tarde/);
+    expect(validar(p, plan)).toEqual([]);
+  });
+});
+
+describe("fechas límite", () => {
+  it("un trabajo que vence se agenda antes de su fecha", () => {
+    const sitios = [
+      ...Array.from({ length: 6 }, (_, i) => sitio(`S${i}`, 3)),
+      sitio("URGENTE", 3, { venceEl: "2027-03-03" }),
+    ];
+    const p = pedido(sitios, "2027-03-01", "2027-03-12");
+    const plan = planificar(p);
+    const urgente = plan.visitas.find((v) => v.sitioId === "URGENTE")!;
+    expect(urgente.hasta <= "2027-03-03").toBe(true);
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("la zona donde algo vence se visita primero aunque esté más cerca", () => {
+    const p: Pedido = {
+      ...pedido(
+        [
+          sitio("L1", 3, { zona: "Lejos", lat: -30.5, lon: -58.1 }),
+          sitio("L2", 3, { zona: "Lejos", lat: -30.6, lon: -58.1 }),
+          sitio("C1", 3, { zona: "Cerca", lat: -34.75, lon: -58.45, venceEl: "2027-03-02" }),
+        ],
+        "2027-03-01",
+        "2027-03-12",
+      ),
+      tecnicos: [{ ...TODOTERRENO, zonas: ["Lejos", "Cerca"] }],
+    };
+    const plan = planificar(p);
+    expect(plan.estadias.map((e) => e.zona)).toEqual(["Cerca", "Lejos"]);
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("si no llega, lo dice con ese motivo y no lo agenda tarde", () => {
+    // La fecha ya pasó cuando empieza la ventana: no hay día posible.
+    const p = pedido(
+      [sitio("A", 3), sitio("TARDE", 3, { venceEl: "2027-02-26" })],
+      "2027-03-01",
+      "2027-03-05",
+    );
+    const plan = planificar(p);
+    expect(plan.visitas.map((v) => v.sitioId)).toEqual(["A"]);
+    const fuera = plan.sinUbicar.find((x) => x.sitioId === "TARDE");
+    expect(fuera?.motivo).toMatch(/fecha límite \(2027-02-26\)/);
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("un par que no llega a la fecha no se lleva puesto al compañero", () => {
+    // El bug: al emparejar un sitio con vencimiento y otro sin él, cuando la
+    // fecha se pasaba el bloque entero quedaba afuera y el compañero salía
+    // listado como vencido teniendo todo el mes por delante.
+    const sitios = [
+      ...Array.from({ length: 5 }, (_, i) => sitio(`S${i}`, 3)),
+      sitio("VENCIDO", 3, { venceEl: "2027-03-01", lat: -31.001, lon: -59 }),
+      sitio("INOCENTE", 3, { lat: -31.002, lon: -59 }),
+    ];
+    const p = pedido(sitios, "2027-03-02", "2027-03-08");
+    const plan = planificar(p);
+    expect(plan.visitas.map((v) => v.sitioId)).toContain("INOCENTE");
+    expect(plan.sinUbicar.map((x) => x.sitioId)).toEqual(["VENCIDO"]);
+    expect(validar(p, plan)).toEqual([]);
+  });
+});
+
+describe("la ruta dentro de la zona", () => {
+  it("encadena por cercanía en vez de rebotar de punta a punta", () => {
+    // Cuatro sitios en fila. Con los ids al revés de la geografía, ordenar por
+    // id haría ir y volver; la ruta tiene que recorrerlos de corrido.
+    const p = pedido(
+      [
+        sitio("A", 3, { lat: -31.0, lon: -59 }),
+        sitio("B", 3, { lat: -31.9, lon: -59 }),
+        sitio("C", 3, { lat: -31.3, lon: -59 }),
+        sitio("D", 3, { lat: -31.6, lon: -59 }),
+      ],
+      "2027-03-01",
+      "2027-03-04",
+    );
+    const plan = planificar(p);
+    const total = plan.saltos.reduce((n, s) => n + s.km, 0);
+    // El recorrido de punta a punta son ~100 km; rebotando pasa de 200.
+    expect(total).toBeLessThan(150);
+    expect(validar(p, plan)).toEqual([]);
+  });
+
+  it("los saltos largos del ejemplo son todos cambios de zona", () => {
+    const p = pedidoDeEjemplo(60, 7);
+    const plan = planificar(p);
+    const malos = plan.saltos.filter((s) => s.km > 100 && !s.cambiaDeZona);
+    expect(malos, JSON.stringify(malos)).toEqual([]);
+  });
+});
+
+describe("el costo del plan", () => {
+  it("cuenta la ida y la vuelta, no sólo lo que hay en el medio", () => {
+    const p: Pedido = {
+      ...pedido([sitio("A", 3, { lat: -31, lon: -59 })], "2027-03-01", "2027-03-05"),
+      deposito: { lat: -34.7, lon: -58.4 },
+    };
+    const plan = planificar(p);
+    expect(plan.saltos).toEqual([]); // un solo trabajo: no hay traslados entre sitios
+    // Y aun así se manejaron unos 820 km, que es lo que el plan tiene que decir.
+    expect(plan.costo.kmDeViaje).toBeGreaterThan(700);
+  });
+
+  it("cuenta una jornada por día ocupado, no una por visita", () => {
+    const p = pedido([sitio("A", 3), sitio("B", 3)], "2027-03-01", "2027-03-01");
+    const plan = planificar(p);
+    expect(plan.visitas).toHaveLength(2);
+    expect(plan.costo.jornadas).toBe(1);
+  });
+
+  it("no cuenta noches en una zona a la que se va y se vuelve en el día", () => {
+    const p: Pedido = {
+      ...pedido([sitio("A", 3, { lat: -34.75, lon: -58.45 })], "2027-03-01", "2027-03-05"),
+      deposito: { lat: -34.7, lon: -58.4 },
+    };
+    expect(planificar(p).costo.nochesFuera).toBe(0);
   });
 });

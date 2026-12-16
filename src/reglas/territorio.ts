@@ -28,8 +28,35 @@
  * peor caso del plan siendo el mejor.
  */
 
-import type { Estadia, Plan, Punto, Sitio, Tecnico } from "../dominio/tipos.js";
+import type {
+  Costo,
+  Estadia,
+  Plan,
+  Preferencias,
+  Punto,
+  Salto,
+  Sitio,
+  Tecnico,
+} from "../dominio/tipos.js";
 import { diasDePermanencia } from "./calendario.js";
+
+/**
+ * Lo que se busca cuando el calendario deja margen.
+ *
+ * Un mes corrido es el objetivo porque es la unidad en la que se alquila; por
+ * debajo de eso se paga por noche. Los 100 km son el punto donde ir y volver en
+ * el día deja de tener sentido: son unas dos horas y media de manejo por
+ * jornada, que se le restan al trabajo. El mismo número sirve para quedarse y
+ * para saltar de un día a otro porque es la misma razón.
+ *
+ * Viven acá, entre las reglas, y no en el motor: el validador también las
+ * necesita, y no tiene por qué importar nada del algoritmo que arma el plan.
+ */
+export const PREFERENCIAS: Preferencias = {
+  estadiaMinimaEnDias: 30,
+  kmQueJustificanQuedarse: 100,
+  kmEntreDiasSeguidos: 100,
+};
 
 const RADIO_TIERRA_KM = 6371;
 
@@ -90,12 +117,25 @@ export function duenoDeCadaZona(
  * De más lejos a más cerca. La idea es salir con el viaje largo y volver
  * acercándose: si algo se corre al final de la ventana, lo que queda sin hacer
  * es lo que está a una hora de la base, no lo que está a seis.
+ *
+ * Lo único que da vuelta ese orden es una fecha límite: una zona donde algo
+ * vence va primero, por temprano que venza, aunque esté a la vuelta de la
+ * esquina. Es un peor plan en kilómetros y el correcto igual, porque una
+ * garantía que se pasa no es un trabajo tarde: es un trabajo que ya no se cobra.
  */
 export function ordenDeRecorrido(
   zonas: readonly string[],
   km: ReadonlyMap<string, number>,
+  vence: (zona: string) => string | undefined = () => undefined,
 ): string[] {
-  return [...zonas].sort((a, b) => (km.get(b) ?? 0) - (km.get(a) ?? 0) || a.localeCompare(b));
+  return [...zonas].sort((a, b) => {
+    const va = vence(a);
+    const vb = vence(b);
+    if (va !== undefined && vb !== undefined && va !== vb) return va.localeCompare(vb);
+    if (va !== undefined && vb === undefined) return -1;
+    if (va === undefined && vb !== undefined) return 1;
+    return (km.get(b) ?? 0) - (km.get(a) ?? 0) || a.localeCompare(b);
+  });
 }
 
 /**
@@ -172,7 +212,7 @@ function cerrar(e: Estadia & { _ultimo: string }): Estadia {
  */
 export function avisosDeViaje(
   estadias: readonly Estadia[],
-  estadiaMinimaEnDias: number,
+  estadiaMinimaEnDias: (tecnicoId: string) => number,
   kmQueJustificanQuedarse: number,
 ): string[] {
   const avisos: string[] = [];
@@ -195,14 +235,138 @@ export function avisosDeViaje(
       );
       continue;
     }
-    if (primera.diasCorridos < estadiaMinimaEnDias) {
+    const minimo = estadiaMinimaEnDias(primera.tecnicoId);
+    if (primera.diasCorridos < minimo) {
       avisos.push(
         `${primera.tecnicoId} está ${primera.diasCorridos} día(s) en ${primera.zona}, ` +
-          `a ${primera.kmDesdeLaBase} km (lo deseable son ${estadiaMinimaEnDias}). ` +
+          `a ${primera.kmDesdeLaBase} km (lo deseable para él son ${minimo}). ` +
           `No hay más trabajo cargado ahí: si se va a viajar, conviene sumarle lo que esté ` +
           `pendiente de esa zona antes de salir`,
       );
     }
   }
   return avisos.sort();
+}
+
+/**
+ * Cada traslado entre dos trabajos seguidos de la misma persona.
+ *
+ * Se arman recorriendo las visitas en el orden en que ocurren. Una permanencia
+ * de varios días es UNA visita y no genera salto: no se viaja a ningún lado en
+ * el medio. Un día con dos sitios sí genera uno, el del mediodía, y es el que
+ * más duele porque sale de la jornada de trabajo.
+ */
+export function saltosDe(
+  plan: Pick<Plan, "visitas">,
+  sitios: readonly Sitio[],
+): Salto[] {
+  const porId = new Map(sitios.map((s) => [s.id, s]));
+  const saltos: Salto[] = [];
+
+  for (const tecnicoId of [...new Set(plan.visitas.map((v) => v.tecnicoId))].sort()) {
+    const suyas = plan.visitas
+      .filter((v) => v.tecnicoId === tecnicoId)
+      .sort(
+        (a, b) =>
+          a.desde.localeCompare(b.desde) ||
+          (a.turno === "tarde" ? 1 : 0) - (b.turno === "tarde" ? 1 : 0) ||
+          a.sitioId.localeCompare(b.sitioId),
+      );
+    for (let i = 1; i < suyas.length; i++) {
+      const previa = suyas[i - 1]!;
+      const actual = suyas[i]!;
+      const de = porId.get(previa.sitioId);
+      const a = porId.get(actual.sitioId);
+      if (de === undefined || a === undefined || de.id === a.id) continue;
+      saltos.push({
+        tecnicoId,
+        de: de.id,
+        a: a.id,
+        zona: de.zona,
+        desde: previa.desde,
+        hasta: actual.desde,
+        km: Math.round(distanciaKm(de, a)),
+        mismoDia: previa.desde === actual.desde,
+        cambiaDeZona: de.zona !== a.zona,
+      });
+    }
+  }
+  return saltos;
+}
+
+/**
+ * Los saltos que no se justifican.
+ *
+ * Un salto largo **al cambiar de zona** es legítimo y no se avisa: en la zona
+ * anterior ya no quedaba nada, así que hubo que manejar doscientos cincuenta
+ * kilómetros un miércoles. Pasa una vez por zona y es el precio de ir.
+ *
+ * Un salto largo **dentro de una zona** es otra cosa: había un sitio más cerca
+ * para hacer ese día y el orden quedó mal armado. Y uno largo **dentro del
+ * mismo día** es el peor de todos, porque esas dos horas salen del trabajo, no
+ * del viaje.
+ */
+export function avisosDeSaltos(
+  saltos: readonly Salto[],
+  kmEntreDiasSeguidos: number,
+): string[] {
+  const avisos: string[] = [];
+  for (const s of saltos) {
+    if (s.km <= kmEntreDiasSeguidos) continue;
+    if (s.mismoDia) {
+      avisos.push(
+        `${s.tecnicoId} tiene ${s.de} y ${s.a} el mismo día (${s.desde}) a ${s.km} km: ` +
+          `el viaje del mediodía se come la mitad de la tarde`,
+      );
+    } else if (!s.cambiaDeZona) {
+      avisos.push(
+        `${s.tecnicoId} salta ${s.km} km dentro de ${s.zona} entre el ${s.desde} y el ` +
+          `${s.hasta} (${s.de} → ${s.a}): no cambia de zona, así que el orden de los días ` +
+          `se puede mejorar`,
+      );
+    }
+  }
+  return avisos.sort();
+}
+
+/**
+ * El plan en kilómetros, noches y jornadas.
+ *
+ * Los kilómetros incluyen la ida desde la base y la vuelta: un plan que manda a
+ * alguien una sola vez a cuatrocientos kilómetros ya gastó ochocientos antes de
+ * tocar un equipo, y si eso no se cuenta, el plan parece más barato de lo que es.
+ *
+ * Las noches se cuentan sólo donde la distancia las justifica; en una zona
+ * cercana la persona vuelve a dormir a su casa. `diasCorridos - 1` porque el
+ * último día se vuelve: cuatro días de permanencia son tres noches.
+ */
+export function costoDe(
+  plan: Pick<Plan, "visitas" | "estadias">,
+  sitios: readonly Sitio[],
+  base: (tecnicoId: string) => Punto,
+  kmQueJustificanQuedarse: number,
+): Costo {
+  const porId = new Map(sitios.map((s) => [s.id, s]));
+  const saltos = saltosDe(plan, sitios);
+  let kmDeViaje = saltos.reduce((n, s) => n + s.km, 0);
+  const jornadas = new Set<string>();
+
+  for (const tecnicoId of [...new Set(plan.visitas.map((v) => v.tecnicoId))].sort()) {
+    const suyas = plan.visitas
+      .filter((v) => v.tecnicoId === tecnicoId)
+      .sort((a, b) => a.desde.localeCompare(b.desde) || a.sitioId.localeCompare(b.sitioId));
+    const primero = porId.get(suyas[0]?.sitioId ?? "");
+    const ultimo = porId.get(suyas[suyas.length - 1]?.sitioId ?? "");
+    if (primero !== undefined) kmDeViaje += Math.round(distanciaKm(base(tecnicoId), primero));
+    if (ultimo !== undefined) kmDeViaje += Math.round(distanciaKm(ultimo, base(tecnicoId)));
+    for (const v of suyas) {
+      for (const d of diasDePermanencia(v.desde, v.hasta)) jornadas.add(`${tecnicoId}|${d}`);
+    }
+  }
+
+  const nochesFuera = plan.estadias
+    .filter((e) => e.kmDesdeLaBase >= kmQueJustificanQuedarse)
+    .reduce((n, e) => n + Math.max(0, e.diasCorridos - 1), 0);
+
+  return { kmDeViaje, nochesFuera, jornadas: jornadas.size };
 }

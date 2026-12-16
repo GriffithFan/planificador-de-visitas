@@ -14,11 +14,11 @@
  * algo que se corre, no en algo que uno se acuerda de hacer.
  */
 
-import type { Pedido, Punto, Sitio, Plan, Visita } from "../dominio/tipos.js";
+import type { Pedido, Plan, Punto, Sitio, Visita } from "../dominio/tipos.js";
 import { diasDePermanencia, diasHabiles, esFinDeSemana } from "../reglas/calendario.js";
 import type { Carga } from "../reglas/carga.js";
 import { estimarCarga, repartoDeTurnos } from "../reglas/carga.js";
-import { estadiasDe } from "../reglas/territorio.js";
+import { PREFERENCIAS, costoDe, estadiasDe, saltosDe } from "../reglas/territorio.js";
 
 export interface Violacion {
   invariante: string;
@@ -46,6 +46,16 @@ const tolera = (pedido: Pedido, s: Sitio): boolean => {
 
 const baseDe = (pedido: Pedido) => (tecnicoId: string): Punto =>
   pedido.tecnicos.find((t) => t.id === tecnicoId)?.base ?? pedido.deposito;
+
+/** En qué turnos puede entrar esa persona a ese sitio: los que abre, menos su turno fijo. */
+function turnosPosibles(
+  pedido: Pedido,
+  sitio: Sitio,
+  tecnicoId: string,
+): readonly ("mañana" | "tarde")[] {
+  const fijo = pedido.tecnicos.find((t) => t.id === tecnicoId)?.turnoPorTipo?.[sitio.tipo];
+  return fijo === undefined ? sitio.abre : sitio.abre.filter((t) => t === fijo);
+}
 
 /** Las visitas agrupadas por técnico y por día del calendario. */
 function agenda(plan: Plan): Map<string, Map<string, Visita[]>> {
@@ -137,6 +147,28 @@ export const INVARIANTES: readonly Invariante[] = [
     },
   },
   {
+    nombre: "nadie trabaja un día que no tiene disponible",
+    porque:
+      "las vacaciones y las licencias se piden con un mes de anticipación y el cronograma se " +
+      "arma después; agendarle un trabajo igual significa que alguien se entera el lunes a la " +
+      "mañana. Y una permanencia de dos días tampoco puede saltar por encima de uno de esos " +
+      "días: son dos jornadas seguidas, no dos jornadas",
+    revisar({ tecnicos }, plan) {
+      const malos: string[] = [];
+      for (const t of tecnicos) {
+        const fuera = new Set(t.noDisponible ?? []);
+        if (fuera.size === 0) continue;
+        for (const v of plan.visitas.filter((x) => x.tecnicoId === t.id)) {
+          const choques = diasDePermanencia(v.desde, v.hasta).filter((d) => fuera.has(d));
+          if (choques.length > 0) {
+            malos.push(`${t.id} en ${v.sitioId} (${v.desde} → ${v.hasta}) toca ${choques.join(", ")}`);
+          }
+        }
+      }
+      return malos;
+    },
+  },
+  {
     nombre: "nadie tiene más de dos trabajos en un día",
     porque: "la jornada se parte en dos turnos como mucho; un tercero no tiene dónde entrar",
     revisar(_pedido, plan) {
@@ -181,17 +213,18 @@ export const INVARIANTES: readonly Invariante[] = [
     porque:
       "si el que va solo figura a la mañana teniendo la tarde abierta, esa tarde queda muerta " +
       "sin que nadie lo decida; si los dos de un día figuran a la mañana, uno de los dos no se hace",
-    revisar({ sitios }, plan) {
-      const mapa = porId(sitios);
+    revisar(pedido, plan) {
+      const mapa = porId(pedido.sitios);
       const malos: string[] = [];
       for (const [tecnico, dias] of agenda(plan)) {
         for (const [dia, vs] of dias) {
           const sola = vs.length === 1 ? vs[0] : undefined;
           if (sola) {
             const s = mapa.get(sola.sitioId);
-            // El que va solo ocupa el día entero; si el sitio abre en un único
-            // turno, el turno es ese y no "completo": la otra mitad está cerrada.
-            const esperado = s && s.abre.length === 1 ? s.abre[0] : "completo";
+            // El que va solo ocupa el día entero; si le queda un único turno
+            // posible, el turno es ese y no "completo": la otra mitad está cerrada.
+            const posibles = s === undefined ? [] : turnosPosibles(pedido, s, tecnico);
+            const esperado = posibles.length === 1 ? posibles[0] : "completo";
             if (sola.turno !== esperado) {
               malos.push(
                 `${sola.sitioId} va solo el ${dia} y figura "${sola.turno}" cuando corresponde "${esperado}"`,
@@ -226,6 +259,26 @@ export const INVARIANTES: readonly Invariante[] = [
           const s = mapa.get(v.sitioId)!;
           return `${v.sitioId} va en turno "${v.turno}" y abre ${s.abre.join(" y ") || "nunca"}`;
         });
+    },
+  },
+  {
+    nombre: "cada visita respeta el turno fijo de esa persona para ese tipo",
+    porque:
+      "una cuadrilla que hace las obras a la mañana y los mantenimientos a la tarde lo hace " +
+      "porque la obra necesita el edificio entero; mezclarlo deja a los dos trabajos a medias",
+    revisar(pedido, plan) {
+      const mapa = porId(pedido.sitios);
+      const malos: string[] = [];
+      for (const v of plan.visitas) {
+        const s = mapa.get(v.sitioId);
+        if (!s) continue;
+        const fijo = pedido.tecnicos.find((t) => t.id === v.tecnicoId)?.turnoPorTipo?.[s.tipo];
+        if (fijo === undefined) continue;
+        if (v.turno !== fijo) {
+          malos.push(`${v.sitioId} (${s.tipo}) va en "${v.turno}" y ${v.tecnicoId} lo hace a la ${fijo}`);
+        }
+      }
+      return malos;
     },
   },
   {
@@ -317,22 +370,68 @@ export const INVARIANTES: readonly Invariante[] = [
     },
   },
   {
-    nombre: "las estadías declaradas coinciden con las visitas",
+    nombre: "nada con fecha límite se agenda después de su fecha",
     porque:
-      "las estadías son el resumen con el que se discute alojamiento y viáticos; si no salen " +
-      "de las mismas visitas que el cronograma, se termina pagando por un plan que no existe",
+      "una garantía vencida no es un trabajo tarde, es un trabajo que ya no se cobra; si no " +
+      "llegaba, hay que decirlo a tiempo para negociarlo, no agendarlo igual y descubrirlo después",
+    revisar({ sitios }, plan) {
+      const mapa = porId(sitios);
+      return plan.visitas
+        .filter((v) => {
+          const limite = mapa.get(v.sitioId)?.venceEl;
+          return limite !== undefined && v.hasta > limite;
+        })
+        .map((v) => `${v.sitioId} termina el ${v.hasta} y vencía el ${mapa.get(v.sitioId)!.venceEl!}`);
+    },
+  },
+  {
+    nombre: "el resumen del plan sale de las mismas visitas",
+    porque:
+      "las estadías, los saltos y el costo son con lo que se discute alojamiento, combustible " +
+      "y viáticos. Si no salen del mismo cronograma que se va a ejecutar, se termina pagando " +
+      "por un plan que no existe — y es el error más difícil de ver, porque las dos mitades " +
+      "del documento se leen bien por separado",
     revisar(pedido, plan) {
-      const recalculadas = estadiasDe(plan, pedido.sitios, baseDe(pedido));
-      const clave = (e: (typeof recalculadas)[number]) =>
+      const malos: string[] = [];
+      const base = baseDe(pedido);
+
+      const claveEstadia = (e: Plan["estadias"][number]) =>
         `${e.tecnicoId}|${e.zona}|${e.desde}|${e.hasta}|${e.diasCorridos}|${e.visitas}|${e.kmDesdeLaBase}`;
-      const dichas = [...plan.estadias].map(clave).sort();
-      const reales = recalculadas.map(clave).sort();
-      if (dichas.join("\n") === reales.join("\n")) return [];
-      return [
-        `el plan declara ${dichas.length} estadía(s) y de las visitas salen ${reales.length}: ` +
-          `sobran [${dichas.filter((k) => !reales.includes(k)).join(" / ")}] y ` +
-          `faltan [${reales.filter((k) => !dichas.includes(k)).join(" / ")}]`,
-      ];
+      const dichas = [...plan.estadias].map(claveEstadia).sort();
+      const reales = estadiasDe(plan, pedido.sitios, base).map(claveEstadia).sort();
+      if (dichas.join("\n") !== reales.join("\n")) {
+        malos.push(
+          `el plan declara ${dichas.length} estadía(s) y de las visitas salen ${reales.length}: ` +
+            `sobran [${dichas.filter((k) => !reales.includes(k)).join(" / ")}] y ` +
+            `faltan [${reales.filter((k) => !dichas.includes(k)).join(" / ")}]`,
+        );
+      }
+
+      const claveSalto = (x: Plan["saltos"][number]) =>
+        `${x.tecnicoId}|${x.de}→${x.a}|${x.desde}|${x.hasta}|${x.km}|${x.mismoDia}|${x.cambiaDeZona}`;
+      const saltosDichos = [...plan.saltos].map(claveSalto).sort();
+      const saltosReales = saltosDe(plan, pedido.sitios).map(claveSalto).sort();
+      if (saltosDichos.join("\n") !== saltosReales.join("\n")) {
+        malos.push(
+          `el plan declara ${saltosDichos.length} salto(s) y de las visitas salen ` +
+            `${saltosReales.length}`,
+        );
+      }
+
+      const pref = { ...PREFERENCIAS, ...pedido.preferencias };
+      const real = costoDe(plan, pedido.sitios, base, pref.kmQueJustificanQuedarse);
+      if (
+        real.kmDeViaje !== plan.costo.kmDeViaje ||
+        real.nochesFuera !== plan.costo.nochesFuera ||
+        real.jornadas !== plan.costo.jornadas
+      ) {
+        malos.push(
+          `el costo declarado es ${plan.costo.kmDeViaje} km / ${plan.costo.nochesFuera} noches / ` +
+            `${plan.costo.jornadas} jornadas, y de las visitas salen ${real.kmDeViaje} km / ` +
+            `${real.nochesFuera} noches / ${real.jornadas} jornadas`,
+        );
+      }
+      return malos;
     },
   },
   {
@@ -361,6 +460,8 @@ export const INVARIANTES: readonly Invariante[] = [
 
         for (const t of pedido.tecnicos) {
           if (!t.hace.includes(s.tipo) || !t.zonas.includes(s.zona)) continue;
+          if (turnosPosibles(pedido, s, t.id).length === 0) continue;
+          const noDisponible = new Set(t.noDisponible ?? []);
           const dias = ocupacion.get(t.id) ?? new Map<string, Visita[]>();
 
           // El tramo que esta persona ya pasa en esta zona. Si no pasa ninguno,
@@ -374,6 +475,8 @@ export const INVARIANTES: readonly Invariante[] = [
 
           const libre = (d: string): boolean => {
             if (d < desde || d > hasta) return false;
+            if (noDisponible.has(d)) return false;
+            if (s.venceEl !== undefined && d > s.venceEl) return false;
             const ese = dias.get(d) ?? [];
             if (ese.length === 0) return true;
             // Un día con un ocupante sólo recibe a otro si los dos toleran
@@ -384,7 +487,7 @@ export const INVARIANTES: readonly Invariante[] = [
               otro !== undefined &&
               otro.zona === s.zona &&
               tolera(pedido, otro) &&
-              repartoDeTurnos(otro, s) !== null
+              repartoDeTurnos(otro, s, (x) => turnosPosibles(pedido, x, t.id)) !== null
             );
           };
 
