@@ -8,27 +8,38 @@
 import { describe, expect, it } from "vitest";
 import type { Pedido, Plan, Sitio, Visita } from "../src/dominio/tipos.js";
 import { INVARIANTES, reporte, validar } from "../src/validar/invariantes.js";
-import { ESCALA_MANTENIMIENTO, ESCALA_RENOVACION } from "../src/datos/ejemplo.js";
+import { DEPOSITO, ESCALA_MANTENIMIENTO, ESCALA_RENOVACION } from "../src/datos/ejemplo.js";
 import { planificar } from "../src/planificar/motor.js";
+import { estadiasDe } from "../src/reglas/territorio.js";
 
-const sitio = (id: string, equipos: number, zona = "Z"): Sitio => ({
+const sitio = (id: string, equipos: number, p: Partial<Sitio> = {}): Sitio => ({
   id,
   nombre: id,
-  zona,
+  zona: "Z",
   equipos,
+  abre: ["mañana", "tarde"],
   lat: -31,
   lon: -59,
   tipo: "mantenimiento",
+  ...p,
 });
 
 const PEDIDO: Pedido = {
-  sitios: [sitio("A", 2), sitio("B", 3), sitio("G", 20), sitio("OTRA", 2, "W")],
+  sitios: [
+    sitio("A", 2),
+    sitio("B", 3),
+    sitio("G", 25), // 2 días, no comparte
+    sitio("TEMPRANO", 2, { abre: ["mañana"] }),
+    sitio("OTRA", 2, { zona: "W", lat: -38, lon: -62 }),
+  ],
   tecnicos: [
-    { id: "T01", nombre: "Mantenimiento", hace: ["mantenimiento"] },
-    { id: "T02", nombre: "Renovaciones", hace: ["renovacion"] },
+    { id: "T01", nombre: "Mantenimiento", hace: ["mantenimiento"], zonas: ["Z", "W"] },
+    { id: "T02", nombre: "Renovaciones", hace: ["renovacion"], zonas: ["Z", "W"] },
+    { id: "T03", nombre: "Otra provincia", hace: ["mantenimiento"], zonas: ["AJENA"] },
   ],
   ventana: { desde: "2027-03-01", hasta: "2027-03-19", feriados: ["2027-03-10"] },
   escalas: { mantenimiento: ESCALA_MANTENIMIENTO, renovacion: ESCALA_RENOVACION },
+  deposito: DEPOSITO,
 };
 
 const visita = (p: Partial<Visita> & Pick<Visita, "sitioId">): Visita => ({
@@ -40,14 +51,21 @@ const visita = (p: Partial<Visita> & Pick<Visita, "sitioId">): Visita => ({
   ...p,
 });
 
-/** Un plan donde todo lo no mencionado queda sin ubicar, para no disparar otras invariantes. */
-function plan(visitas: Visita[]): Plan {
+/**
+ * Un plan donde todo lo no mencionado queda sin ubicar y las estadías se
+ * recalculan, para que cada test dispare sólo la invariante que viene a probar.
+ */
+function plan(visitas: Visita[], sinUbicar?: Plan["sinUbicar"]): Plan {
   const puestos = new Set(visitas.map((v) => v.sitioId));
   return {
     visitas,
-    sinUbicar: PEDIDO.sitios
-      .filter((s) => !puestos.has(s.id))
-      .map((s) => ({ sitioId: s.id, motivo: "a propósito, para este test" })),
+    sinUbicar:
+      sinUbicar ??
+      PEDIDO.sitios
+        .filter((s) => !puestos.has(s.id))
+        .map((s) => ({ sitioId: s.id, motivo: "a propósito, para este test" })),
+    estadias: estadiasDe({ visitas }, PEDIDO.sitios, () => DEPOSITO),
+    avisos: [],
   };
 }
 
@@ -56,12 +74,13 @@ const rompe = (p: Plan, invariante: string) =>
 
 describe("el validador agarra los planes rotos", () => {
   it("un sitio duplicado", () => {
-    const p: Plan = { visitas: [visita({ sitioId: "A" }), visita({ sitioId: "A" })], sinUbicar: [] };
-    expect(rompe(p, "cada sitio aparece una sola vez")).toBe(true);
+    expect(
+      rompe(plan([visita({ sitioId: "A" }), visita({ sitioId: "A" })], []), "cada sitio aparece una sola vez"),
+    ).toBe(true);
   });
 
   it("un sitio que desapareció del plan", () => {
-    expect(rompe({ visitas: [visita({ sitioId: "A" })], sinUbicar: [] }, "cada sitio aparece una sola vez")).toBe(true);
+    expect(rompe(plan([visita({ sitioId: "A" })], []), "cada sitio aparece una sola vez")).toBe(true);
   });
 
   it("un sitio que no estaba en el pedido", () => {
@@ -96,14 +115,11 @@ describe("el validador agarra los planes rotos", () => {
 
   it("tres trabajos en un mismo día", () => {
     const d = { desde: "2027-03-01", hasta: "2027-03-01" };
-    const p: Plan = {
-      visitas: [
-        visita({ sitioId: "A", ...d, turno: "mañana" }),
-        visita({ sitioId: "B", ...d, turno: "tarde" }),
-        visita({ sitioId: "OTRA", ...d, turno: "mañana" }),
-      ],
-      sinUbicar: [{ sitioId: "G", motivo: "a propósito" }],
-    };
+    const p = plan([
+      visita({ sitioId: "A", ...d, turno: "mañana" }),
+      visita({ sitioId: "B", ...d, turno: "tarde" }),
+      visita({ sitioId: "TEMPRANO", ...d, turno: "mañana" }),
+    ]);
     expect(rompe(p, "nadie tiene más de dos trabajos en un día")).toBe(true);
   });
 
@@ -117,8 +133,20 @@ describe("el validador agarra los planes rotos", () => {
   });
 
   it("alguien que va solo pero figura a la mañana: la tarde queda muerta", () => {
-    const p = plan([visita({ sitioId: "A", turno: "mañana" })]);
-    expect(rompe(p, "los turnos del día se corresponden con lo que pasa ese día")).toBe(true);
+    expect(
+      rompe(plan([visita({ sitioId: "A", turno: "mañana" })]), "los turnos del día se corresponden con lo que pasa ese día"),
+    ).toBe(true);
+  });
+
+  it("alguien que abre sólo a la mañana y figura el día completo", () => {
+    // Mentira al revés: decir "completo" cuando a la tarde está cerrado hace
+    // parecer que ese día se aprovechó entero.
+    expect(
+      rompe(
+        plan([visita({ sitioId: "TEMPRANO", turno: "completo" })]),
+        "los turnos del día se corresponden con lo que pasa ese día",
+      ),
+    ).toBe(true);
   });
 
   it("dos en el mismo día y los dos a la mañana", () => {
@@ -130,10 +158,18 @@ describe("el validador agarra los planes rotos", () => {
     expect(rompe(p, "los turnos del día se corresponden con lo que pasa ese día")).toBe(true);
   });
 
-  it("una duración que no respeta la escala", () => {
-    // G tiene 20 equipos: la escala dice 2 días, acá va 1.
-    const p = plan([visita({ sitioId: "G", dias: 1 })]);
-    expect(rompe(p, "la duración respeta la escala")).toBe(true);
+  it("alguien agendado en un turno en el que el sitio está cerrado", () => {
+    const d = { desde: "2027-03-01", hasta: "2027-03-01" };
+    const p = plan([
+      visita({ sitioId: "TEMPRANO", ...d, turno: "tarde" }),
+      visita({ sitioId: "A", ...d, turno: "mañana" }),
+    ]);
+    expect(rompe(p, "nadie entra en un turno en el que el sitio está cerrado")).toBe(true);
+  });
+
+  it("una duración que no respeta la carga estimada", () => {
+    // G tiene 25 equipos: la carga dice 2 días, acá va 1.
+    expect(rompe(plan([visita({ sitioId: "G", dias: 1 })]), "la duración respeta la carga estimada")).toBe(true);
   });
 
   it("un par que cruza zonas", () => {
@@ -146,20 +182,76 @@ describe("el validador agarra los planes rotos", () => {
   });
 
   it("un trabajo asignado a quien no lo hace", () => {
-    const p = plan([visita({ sitioId: "A", tecnicoId: "T02" })]);
-    expect(rompe(p, "cada trabajo lo hace alguien que lo hace")).toBe(true);
+    expect(
+      rompe(plan([visita({ sitioId: "A", tecnicoId: "T02" })]), "cada trabajo lo hace alguien que lo hace y que tiene esa zona"),
+    ).toBe(true);
+  });
+
+  it("un trabajo mandado a una zona que no es de esa persona", () => {
+    expect(
+      rompe(plan([visita({ sitioId: "A", tecnicoId: "T03" })]), "cada trabajo lo hace alguien que lo hace y que tiene esa zona"),
+    ).toBe(true);
+  });
+
+  it("volver a una zona que ya se había dejado", () => {
+    // Z el lunes, W el martes, Z otra vez el miércoles: dos viajes a Z.
+    const p = plan([
+      visita({ sitioId: "A", desde: "2027-03-01", hasta: "2027-03-01" }),
+      visita({ sitioId: "OTRA", desde: "2027-03-02", hasta: "2027-03-02" }),
+      visita({ sitioId: "B", desde: "2027-03-03", hasta: "2027-03-03" }),
+    ]);
+    expect(rompe(p, "nadie vuelve a una zona que ya dejó")).toBe(true);
+  });
+
+  it("un resumen de estadías que no sale de las visitas del plan", () => {
+    const base = plan([visita({ sitioId: "A" })]);
+    const mentiroso: Plan = {
+      ...base,
+      estadias: [
+        {
+          tecnicoId: "T01",
+          zona: "Z",
+          desde: "2027-03-01",
+          hasta: "2027-03-28",
+          diasCorridos: 28,
+          visitas: 20,
+          kmDesdeLaBase: 400,
+        },
+      ],
+    };
+    expect(rompe(mentiroso, "las estadías declaradas coinciden con las visitas")).toBe(true);
   });
 
   it("descartar un sitio que todavía entraba", () => {
-    const p: Plan = {
-      visitas: [visita({ sitioId: "A" })],
-      sinUbicar: [
+    // A y B son chicos, de la misma zona y de doble turno: B entraba a la tarde
+    // del mismo día en que A ocupa la mañana.
+    const p = plan(
+      [visita({ sitioId: "A", turno: "mañana" })],
+      [
         { sitioId: "B", motivo: "supuestamente no entraba" },
         { sitioId: "G", motivo: "supuestamente no entraba" },
+        { sitioId: "TEMPRANO", motivo: "supuestamente no entraba" },
         { sitioId: "OTRA", motivo: "supuestamente no entraba" },
       ],
-    };
+    );
     expect(rompe(p, "no se descarta nada que todavía entraba")).toBe(true);
+  });
+
+  it("no se queja de un descarte en una zona a la que la persona nunca fue", () => {
+    // OTRA está sola en W y el plan nunca pasa por W: meterla sería un viaje
+    // aparte por un solo día, que es justo lo que el plan trata de evitar.
+    const p = plan(
+      [visita({ sitioId: "A", turno: "mañana" }), visita({ sitioId: "B", turno: "tarde" })],
+      [
+        { sitioId: "G", motivo: "no entraba" },
+        { sitioId: "TEMPRANO", motivo: "no entraba" },
+        { sitioId: "OTRA", motivo: "no entraba" },
+      ],
+    );
+    const malos = validar(PEDIDO, p).filter(
+      (v) => v.invariante === "no se descarta nada que todavía entraba",
+    );
+    expect(malos.map((m) => m.detalle).join(" ")).not.toMatch(/OTRA/);
   });
 });
 
@@ -179,13 +271,13 @@ describe("el validador no se queja de lo que está bien", () => {
 });
 
 describe("el reporte", () => {
-  it("dice que está todo bien cuando no hay nada", () => {
-    expect(reporte([])).toMatch(/cumple/);
+  it("dice cuántas invariantes cumplió cuando no hay nada", () => {
+    expect(reporte([])).toMatch(new RegExp(`cumple las ${INVARIANTES.length} invariantes`));
   });
 
   it("explica el porqué de cada regla rota, no sólo su nombre", () => {
     const texto = reporte(validar(PEDIDO, plan([visita({ sitioId: "G", dias: 1 })])));
-    expect(texto).toMatch(/la duración respeta la escala/);
-    expect(texto).toMatch(/acuerdo con el cliente/);
+    expect(texto).toMatch(/la duración respeta la carga estimada/);
+    expect(texto).toMatch(/acuerdo sobre cuánto lleva/);
   });
 });

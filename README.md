@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/GriffithFan/planificador-de-visitas/actions/workflows/ci.yml/badge.svg)](https://github.com/GriffithFan/planificador-de-visitas/actions/workflows/ci.yml)
 
-Reparte trabajos de campo entre personas y días hábiles respetando las reglas de la
-operación, y después **revisa su propio resultado** contra doce invariantes.
+Reparte trabajos de campo entre personas, zonas y días hábiles respetando las reglas de la
+operación, y después **revisa su propio resultado** contra quince invariantes.
 
 ```bash
 npm install
@@ -16,14 +16,22 @@ Armar un cronograma parece poner fechas en una planilla. No lo es. Lo difícil n
 fecha: son las reglas que la fecha tiene que respetar, que vienen de la operación y se
 contradicen entre sí.
 
-Una ventana de un mes, treinta lugares para visitar, dos personas. Y entonces:
+Una ventana de un mes, treinta lugares para visitar, cuatro cuadrillas. Y entonces:
 
-- **Un trabajo grande no dura lo mismo que uno chico.** La duración sale de una escala por
-  tramos, porque la operación razona con tramos ("hasta diez es chico"), no con fórmulas.
-- **Dos trabajos chicos pueden compartir el día**, uno a la mañana y otro a la tarde. Uno
-  grande, no: si igual entra otro, la escala no estaba diciendo nada.
-- **El que va solo se queda la jornada entera.** Cortar a las 12 cuando no hay nada más
-  que hacer esa tarde sólo le achica el margen a quien está en el lugar.
+- **El territorio no se optimiza: viene dado.** Quién atiende cada zona se acordó afuera
+  del planificador, por contratos y por dónde vive cada uno. Un planificador que reasigna
+  territorios por su cuenta produce planes que nadie ejecuta.
+- **Conviene quedarse.** Mandar a alguien 300 km el lunes, traerlo y volver a mandarlo el
+  jueves cuesta dos viajes para dos días de trabajo. Si el paso por la zona se estira a
+  semanas, el alojamiento deja de pagarse por noche y pasa a negociarse por mes.
+- **Un trabajo grande no dura lo mismo que uno chico**, y el tamaño no son sólo los
+  equipos: entran las aulas a recorrer y lo que la red dice de antemano.
+- **Un sitio entero fuera de línea no es el peor caso.** Quince equipos que no responden
+  casi nunca son quince equipos rotos: es la térmica o el enlace. Tratarlo como catástrofe
+  reserva dos días para levantar una llave. → [`reglas/carga.ts`](src/reglas/carga.ts)
+- **Los horarios de apertura deciden el volumen.** Dos trabajos de dos horas a diez cuadras
+  no entran en un día si los dos abren sólo a la mañana. Una zona entera así rinde la
+  mitad, y en el conteo de sitios no se ve.
 - **Una permanencia de dos días que arranca un viernes termina el lunes.** En el papel son
   dos días hábiles; en la realidad son cuatro de hotel y de viáticos.
 - **Lo que se junta en un día tiene que estar cerca de verdad.** La zona es una división
@@ -31,8 +39,8 @@ Una ventana de un mes, treinta lugares para visitar, dos personas. Y entonces:
 - **Si algo no entra, hay que decirlo.** Un plan que se declara completo nadie lo revisa.
 
 Cada regla por separado es obvia. Juntas no: mover un trabajo para que no cruce el fin de
-semana corre a todos los que venían atrás, y eso puede dejar un día suelto que ya no sirve
-para nada largo.
+semana corre a todos los que venían atrás, y eso puede partir en dos el paso por una zona
+que estaba a cuatrocientos kilómetros.
 
 ## Lo que hace distinto
 
@@ -43,12 +51,19 @@ el pedido y el plan y los compara. Esa ignorancia es el punto. Un chequeo escrit
 del algoritmo comprueba que el algoritmo hizo lo que el algoritmo cree que hace, que es
 casi siempre cierto y casi nunca útil.
 
-No es una idea de manual: mientras escribía esto, las invariantes encontraron dos errores
-en mi propio motor. Uno descartaba un tipo de trabajo entero y dejaba la agenda de esa
-persona vacía de punta a punta, treinta días sin una sola visita. Los dos pasaban todos los
-demás tests.
+No es una idea de manual: mientras escribía esto, las invariantes encontraron **tres
+errores** en mi propio motor, y los tres pasaban todos los demás tests.
 
-Las doce invariantes, cada una con el problema real que evita:
+1. Un descarte por tipo de trabajo dejaba la agenda de esa persona vacía de punta a punta:
+   treinta días sin una sola visita.
+2. Un cálculo de capacidad hecho con una división tiraba sitios que sí entraban, porque la
+   división no sabe dónde caen los fines de semana.
+3. Un error de modelado: un sitio chico que abría en un solo turno quedaba marcado como
+   "no comparte el día". Suena correcto — la otra mitad del día está cerrada — y mata
+   justo la única pareja que sí funciona: uno de mañana con uno de tarde. El tamaño del
+   trabajo y el horario de apertura son dos cosas distintas y estaban en el mismo campo.
+
+Las quince invariantes, cada una con el problema real que evita:
 
 | Invariante | Qué evita |
 |---|---|
@@ -60,9 +75,12 @@ Las doce invariantes, cada una con el problema real que evita:
 | Nadie tiene más de dos trabajos en un día | Un tercero que no tiene dónde entrar |
 | El que ocupa la jornada no comparte el día | Que la escala no esté diciendo nada |
 | Los turnos se corresponden con el día | Una tarde muerta, o dos trabajos a la misma hora |
-| La duración respeta la escala | Romper el acuerdo con el cliente |
+| Nadie entra en un turno en el que el sitio está cerrado | Llegar y encontrar la puerta cerrada |
+| La duración respeta la carga estimada | Una estimación que no sirve para presupuestar |
 | Los que comparten día son de la misma zona | Cruzar la provincia en el horario del almuerzo |
-| Cada trabajo lo hace alguien que lo hace | Un plan que no se puede ejecutar |
+| Cada trabajo lo hace alguien que lo hace y tiene esa zona | Romper un acuerdo territorial que no está en los datos |
+| Nadie vuelve a una zona que ya dejó | Dos viajes y dos hoteles para el trabajo de uno |
+| Las estadías declaradas coinciden con las visitas | Pagar alojamiento por un plan que no existe |
 | No se descarta nada que todavía entraba | Declararse lleno con lugar disponible |
 
 La demostración valida su propia salida y devuelve un código de error si algo falla, así
@@ -70,16 +88,32 @@ que `npm run demo` sirve de prueba de humo.
 
 ## Cómo está armado
 
-El motor no es un solver. Es un reparto en cinco pasos, y cada uno decide algo que el
+El motor no es un solver. Es un reparto en seis pasos, y cada uno decide algo que el
 siguiente ya da por hecho:
 
-1. **Cuánto dura cada trabajo** → la escala por tramos
-2. **Cuántos días tienen que llevar dos** → aritmética: los días no alcanzan, la diferencia
-   se cubre doblando
-3. **Qué dos trabajos van juntos** → el par más cercano dentro de la zona
-4. **En qué día cae cada bloque** → *first fit* sobre los días hábiles, saltando las
-   posiciones donde una permanencia cruzaría el fin de semana
-5. **Qué hacer con lo que sobró** → un segundo intento contra los huecos que quedaron
+1. **Cuánto trabajo tiene cada sitio** → equipos, aulas y diagnóstico de red se convierten
+   en puntos de carga, y la escala por tramos los convierte en días
+2. **Quién atiende cada zona** → es un dato; las zonas sin dueño se reportan
+3. **Cuántos días hay que doblar** → aritmética: los días no alcanzan, y cada par ahorra
+   exactamente uno
+4. **Qué dos sitios van juntos** → el par más cercano de la zona, entre los de turnos
+   compatibles
+5. **En qué día cae cada bloque** → *first fit* sobre los días hábiles, **zona por zona**,
+   de la más lejana a la más cercana y sin volver atrás
+6. **Qué hacer con lo que sobró** → un segundo intento contra los días que todavía admiten
+   compañía
+
+### Por qué zona por zona
+
+Es la decisión que define el plan. Si los bloques se ordenan sólo por fecha, el calendario
+sale impecable y la persona termina yendo tres veces a la misma zona en el mes. Recorriendo
+zona por zona, de la más lejana a la más cercana, cada paso por una zona es uno solo y lo
+más largo posible: eso es lo que convierte un hotel por noche en un alquiler por mes. Y el
+orden importa porque si algo se corre al final de la ventana, lo que queda sin hacer es lo
+que está a una hora del depósito, no lo que está a seis.
+
+El plan devuelve esos pasos como **estadías**: un renglón por viaje, con los días corridos,
+las jornadas de trabajo y la distancia. Es el resumen con el que se discute alojamiento.
 
 ### Por qué no un solver de restricciones
 
@@ -88,9 +122,16 @@ pueda escribir: hay una lista de cosas que no pueden pasar y un orden de lectura
 plan tiene que respetar para que alguien lo pueda seguir en una planilla. Un reparto en
 pasos se explica frente a quien lo va a ejecutar; un óptimo de 0,3 km menos, no.
 
-El paso 5 existe por la misma razón: el paso 2 calcula la capacidad con una división, y la
-división no sabe de fines de semana. Antes de declarar que algo no entra, se mira el
-calendario de verdad.
+### Lo que el plan avisa en vez de resolver
+
+Hay cosas que no son errores del plan sino del pedido, y el planificador no debería
+taparlas eligiendo por su cuenta:
+
+- una estadía corta en una zona lejana, cuando no hay más caudal cargado ahí;
+- una persona que termina con días hábiles sin trabajo, porque su zona no da para completar
+  la semana a su ritmo;
+- los sitios cuya duración se estimó sin un diagnóstico utilizable, para que nadie lea esa
+  duración como una medición.
 
 ### Decisiones que podrían haber sido otras
 
@@ -98,6 +139,9 @@ calendario de verdad.
   mínimo (Blossom); con decenas de sitios por zona la diferencia son unos pocos kilómetros.
   Hay un test que documenta un caso donde el voraz pierde, para que quede claro que es una
   decisión y no un descuido.
+- **Una zona que la persona nunca llegó a visitar no se parcha con un día suelto.** Sería
+  llenar un viernes libre a costa de un viaje entero por un solo trabajo, que es justo lo
+  que el plan intenta evitar. El sitio sale listado como no ubicado, con el motivo.
 - **Las fechas son días del calendario, no instantes.** Toda la aritmética usa UTC: con
   fechas locales, un plan generado a las 22h en Buenos Aires arranca un día antes que el
   mismo plan generado en Madrid.
@@ -106,6 +150,10 @@ calendario de verdad.
   tolerancia, cuál gana depende del último bit y el plan cambia al reordenar la entrada.
 - **La escala se valida al cargarla.** Una escala con un hueco produce planes que parecen
   correctos hasta que aparece el sitio que cae justo en el hueco.
+- **El depósito es un parámetro, no una constante.** Las distancias se miden contra él, y
+  cada persona puede declarar su propia base: un contratista que vive en la zona no está
+  haciendo ningún viaje largo, y medirlo contra el depósito lo mostraría como el peor caso
+  del plan siendo el mejor.
 
 ## De dónde sale
 
@@ -116,30 +164,37 @@ veinte mañanas sin usar.
 
 Los datos de este repo son **sintéticos** y se generan con un azar sembrado
 ([`src/datos/ejemplo.ts`](src/datos/ejemplo.ts)): el ejemplo da siempre el mismo plan y por
-eso sirve de caso de prueba. No hay ningún dato real acá.
+eso sirve de caso de prueba. No hay ningún dato real acá, y el depósito del ejemplo es un
+punto redondeado del conurbano, no una dirección.
 
 ## Uso
 
 ```ts
 import { planificar, validar, reporte } from "planificador-de-visitas";
 
-const plan = planificar({
-  sitios,           // id, zona, equipos, lat, lon, tipo
-  tecnicos,         // quién hace qué tipo de trabajo
-  ventana,          // desde, hasta, feriados
-  escalas,          // una por tipo: tramos de tamaño → días y si comparte el día
-});
+const pedido = {
+  sitios,        // id, zona, equipos, aulas, abre, lat, lon, tipo, diagnostico
+  tecnicos,      // qué tipos hace, qué zonas tiene, y su base si no sale del depósito
+  ventana,       // desde, hasta, feriados
+  escalas,       // una por tipo: tramos de carga → días y si comparte el día
+  deposito,      // { lat, lon }: desde acá se miden las distancias
+  preferencias,  // opcional: estadiaMinimaEnDias, kmQueJustificanQuedarse
+};
+
+const plan = planificar(pedido);
 
 const problemas = validar(pedido, plan);
 if (problemas.length > 0) console.error(reporte(problemas));
 ```
 
-El plan devuelve las visitas y, aparte, los sitios que **no** entraron con el motivo.
+El plan devuelve cuatro cosas: las `visitas`, los sitios que **no** entraron con el motivo
+(`sinUbicar`), las `estadias` —un renglón por viaje— y los `avisos`, que no invalidan nada
+pero conviene leer antes de mandarlo.
 
 ```bash
 npm run demo              # 30 sitios, semilla por defecto
 npm run demo -- 60 3      # 60 sitios, semilla 3
-npm test                  # 61 tests
+npm test                  # 110 tests
 npm run type-check
 npm run lint
 ```

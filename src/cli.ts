@@ -29,34 +29,35 @@ const tecnico = new Map(pedido.tecnicos.map((t) => [t.id, t]));
 
 console.log(
   `\nVentana ${pedido.ventana.desde} → ${pedido.ventana.hasta} · ${habiles.length} días hábiles` +
-    ` · ${pedido.sitios.length} sitios\n`,
+    ` · ${pedido.sitios.length} sitios · ${pedido.tecnicos.length} responsables\n`,
 );
 
-const ancho = { dia: 23, sitio: 6, zona: 8, turno: 9 };
+const ancho = { dia: 23, sitio: 6, zona: 14, turno: 9 };
 console.log(
   [
     "Días".padEnd(ancho.dia),
     "Sitio".padEnd(ancho.sitio),
     "Zona".padEnd(ancho.zona),
     "Eq.".padStart(4),
+    "Aul.".padStart(4),
     "Turno".padEnd(ancho.turno),
     "Responsable",
   ].join("  "),
 );
-console.log("─".repeat(84));
+console.log("─".repeat(100));
 
 let anterior = "";
 for (const v of plan.visitas) {
   const s = sitio.get(v.sitioId)!;
   const rango = v.desde === v.hasta ? v.desde : `${v.desde} → ${v.hasta}`;
-  const dias = v.dias > 1 ? ` (${v.dias}d)` : "";
-  const etiqueta = `${rango}${dias}`;
+  const etiqueta = `${rango}${v.dias > 1 ? ` (${v.dias}d)` : ""}`;
   console.log(
     [
       (etiqueta === anterior ? "" : etiqueta).padEnd(ancho.dia),
       s.id.padEnd(ancho.sitio),
       s.zona.padEnd(ancho.zona),
       String(s.equipos).padStart(4),
+      String(s.aulas ?? "—").padStart(4),
       v.turno.padEnd(ancho.turno),
       tecnico.get(v.tecnicoId)?.nombre ?? v.tecnicoId,
     ].join("  "),
@@ -64,9 +65,23 @@ for (const v of plan.visitas) {
   anterior = etiqueta;
 }
 
+console.log("\nEstadías (un renglón = un viaje):");
+for (const e of plan.estadias) {
+  console.log(
+    `  · ${e.tecnicoId}  ${e.zona.padEnd(14)}  ${e.desde} → ${e.hasta}  ` +
+      `${String(e.diasCorridos).padStart(2)} días corridos · ${String(e.visitas).padStart(2)} jornadas · ` +
+      `${String(e.kmDesdeLaBase).padStart(4)} km`,
+  );
+}
+
 if (plan.sinUbicar.length > 0) {
   console.log(`\nNo entraron ${plan.sinUbicar.length}:`);
   for (const s of plan.sinUbicar) console.log(`  · ${s.sitioId}: ${s.motivo}`);
+}
+
+if (plan.avisos.length > 0) {
+  console.log(`\nAvisos (${plan.avisos.length}) — no invalidan el plan, pero conviene leerlos:`);
+  for (const a of plan.avisos) console.log(`  · ${a}`);
 }
 
 const violaciones = validar(pedido, plan);

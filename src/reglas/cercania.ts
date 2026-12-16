@@ -46,11 +46,19 @@ const EMPATE_KM = 0.001;
  * diferencia son unos pocos kilómetros, y el voraz se explica en una frase
  * frente a quien tiene que manejar hasta ahí.
  *
- * Devuelve los pares y los sitios que quedaron solos.
+ * `compatibles` filtra qué parejas son admisibles antes de mirar la distancia.
+ * Dos sitios pegados que sólo abren a la mañana están cerca y aun así no pueden
+ * compartir el día, y ese filtro no es asunto de la geografía: lo decide quien
+ * llama. Si no se pasa, cualquier pareja vale.
+ *
+ * Devuelve los pares y los sitios que quedaron solos. Puede devolver menos pares
+ * que los pedidos si el filtro no deja armarlos; eso no es un error, es el caso
+ * de la zona entera de turno mañana.
  */
 export function emparejarPorCercania(
   sitios: readonly Sitio[],
   cuantos: number,
+  compatibles: (a: Sitio, b: Sitio) => boolean = () => true,
 ): { pares: [Sitio, Sitio][]; solos: Sitio[] } {
   if (cuantos < 0) throw new Error(`cantidad de pares negativa: ${cuantos}`);
   const maximo = Math.floor(sitios.length / 2);
@@ -67,6 +75,7 @@ export function emparejarPorCercania(
   for (let i = 0; i < sitios.length; i++) {
     for (let j = i + 1; j < sitios.length; j++) {
       const [a, b] = [sitios[i]!, sitios[j]!].sort((x, y) => x.id.localeCompare(y.id)) as [Sitio, Sitio];
+      if (!compatibles(a, b)) continue;
       candidatos.push({ a, b, km: distanciaKm(a, b) });
     }
   }
