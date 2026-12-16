@@ -1,4 +1,5 @@
 export type {
+  Costo,
   Diagnostico,
   Escala,
   Estadia,
@@ -7,6 +8,7 @@ export type {
   Plan,
   Preferencias,
   Punto,
+  Salto,
   Sitio,
   Tecnico,
   TipoDeTrabajo,
@@ -16,7 +18,7 @@ export type {
   Visita,
 } from "./dominio/tipos.js";
 
-export { planificar, repartirPares, PREFERENCIAS } from "./planificar/motor.js";
+export { planificar, repartirPares } from "./planificar/motor.js";
 export { INVARIANTES, reporte, validar } from "./validar/invariantes.js";
 export type { Invariante, Violacion } from "./validar/invariantes.js";
 export {
@@ -29,13 +31,17 @@ export {
 export type { Carga } from "./reglas/carga.js";
 export { distanciaKm as distanciaEntreSitios, emparejarPorCercania } from "./reglas/cercania.js";
 export {
+  PREFERENCIAS,
+  avisosDeSaltos,
   avisosDeViaje,
   centroDe,
+  costoDe,
   distanciaKm,
   duenoDeCadaZona,
   estadiasDe,
   kmPorZona,
   ordenDeRecorrido,
+  saltosDe,
 } from "./reglas/territorio.js";
 export {
   aFecha,

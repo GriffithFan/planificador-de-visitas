@@ -41,10 +41,11 @@ console.log(
     "Eq.".padStart(4),
     "Aul.".padStart(4),
     "Turno".padEnd(ancho.turno),
+    "Vence".padEnd(10),
     "Responsable",
   ].join("  "),
 );
-console.log("─".repeat(100));
+console.log("─".repeat(112));
 
 let anterior = "";
 for (const v of plan.visitas) {
@@ -59,10 +60,28 @@ for (const v of plan.visitas) {
       String(s.equipos).padStart(4),
       String(s.aulas ?? "—").padStart(4),
       v.turno.padEnd(ancho.turno),
+      (s.venceEl ?? "").padEnd(10),
       tecnico.get(v.tecnicoId)?.nombre ?? v.tecnicoId,
     ].join("  "),
   );
   anterior = etiqueta;
+}
+
+console.log(
+  `\nCosto del plan: ${plan.costo.kmDeViaje} km de viaje · ${plan.costo.nochesFuera} noches ` +
+    `fuera · ${plan.costo.jornadas} jornadas`,
+);
+
+const largos = plan.saltos.filter((s) => s.km > 100);
+if (largos.length > 0) {
+  console.log(`\nSaltos de más de 100 km (${largos.length}):`);
+  for (const s of largos) {
+    console.log(
+      `  · ${s.tecnicoId}  ${s.desde} → ${s.hasta}  ${s.de} → ${s.a}  ` +
+        `${String(s.km).padStart(4)} km  ${s.cambiaDeZona ? "cambia de zona" : "MISMA zona"}` +
+        `${s.mismoDia ? " · el mismo día" : ""}`,
+    );
+  }
 }
 
 console.log("\nEstadías (un renglón = un viaje):");

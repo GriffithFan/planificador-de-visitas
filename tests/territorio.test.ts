@@ -7,12 +7,15 @@
 import { describe, expect, it } from "vitest";
 import type { Punto, Sitio, Tecnico, Visita } from "../src/dominio/tipos.js";
 import {
+  avisosDeSaltos,
   avisosDeViaje,
   centroDe,
   distanciaKm,
   duenoDeCadaZona,
+  costoDe,
   estadiasDe,
   kmPorZona,
+  saltosDe,
   ordenDeRecorrido,
 } from "../src/reglas/territorio.js";
 
@@ -89,6 +92,120 @@ describe("orden de recorrido", () => {
     const km = new Map([["B", 100], ["A", 100]]);
     expect(ordenDeRecorrido(["B", "A"], km)).toEqual(["A", "B"]);
   });
+
+  it("una fecha límite da vuelta el orden aunque la zona esté al lado", () => {
+    const km = new Map([["Cerca", 20], ["Lejos", 480]]);
+    const vence = (z: string) => (z === "Cerca" ? "2027-03-04" : undefined);
+    expect(ordenDeRecorrido(["Cerca", "Lejos"], km, vence)).toEqual(["Cerca", "Lejos"]);
+  });
+
+  it("entre dos zonas que vencen, primero la que vence antes", () => {
+    const km = new Map([["A", 20], ["B", 480]]);
+    const vence = (z: string) => (z === "A" ? "2027-03-04" : "2027-03-02");
+    expect(ordenDeRecorrido(["A", "B"], km, vence)).toEqual(["B", "A"]);
+  });
+});
+
+describe("saltos entre trabajos", () => {
+  const sitios = [
+    sitio("A", "Lejos", -30.5, -58.1),
+    sitio("B", "Lejos", -30.6, -58.1),
+    sitio("C", "Cerca", -34.8, -58.5),
+  ];
+
+  it("mide el traslado de un día al siguiente", () => {
+    const plan = { visitas: [visita("A", "2027-03-01"), visita("B", "2027-03-02")] };
+    const [salto] = saltosDe(plan, sitios);
+    expect(salto!.de).toBe("A");
+    expect(salto!.a).toBe("B");
+    expect(salto!.km).toBe(11);
+    expect(salto!.cambiaDeZona).toBe(false);
+    expect(salto!.mismoDia).toBe(false);
+  });
+
+  it("una permanencia de varios días no genera salto: no se viaja en el medio", () => {
+    const plan = { visitas: [{ ...visita("A", "2027-03-01", "2027-03-03"), dias: 3 }] };
+    expect(saltosDe(plan, sitios)).toEqual([]);
+  });
+
+  it("el traslado del mediodía sí cuenta, y se marca como tal", () => {
+    const plan = {
+      visitas: [
+        { ...visita("A", "2027-03-01"), turno: "mañana" as const },
+        { ...visita("C", "2027-03-01"), turno: "tarde" as const },
+      ],
+    };
+    const [salto] = saltosDe(plan, sitios);
+    expect(salto!.mismoDia).toBe(true);
+    expect(salto!.cambiaDeZona).toBe(true);
+  });
+});
+
+describe("avisos de salto", () => {
+  const salto = (p: Partial<Parameters<typeof avisosDeSaltos>[0][number]> = {}) => ({
+    tecnicoId: "T01",
+    de: "A",
+    a: "B",
+    zona: "Lejos",
+    desde: "2027-03-01",
+    hasta: "2027-03-02",
+    km: 250,
+    mismoDia: false,
+    cambiaDeZona: false,
+    ...p,
+  });
+
+  it("un salto largo dentro de la misma zona es un orden mal armado", () => {
+    const avisos = avisosDeSaltos([salto()], 100);
+    expect(avisos).toHaveLength(1);
+    expect(avisos[0]).toMatch(/250 km dentro de Lejos/);
+  });
+
+  it("un salto largo al cambiar de zona NO se avisa: es el precio de ir", () => {
+    expect(avisosDeSaltos([salto({ cambiaDeZona: true })], 100)).toEqual([]);
+  });
+
+  it("un salto corto no se avisa aunque no cambie de zona", () => {
+    expect(avisosDeSaltos([salto({ km: 40 })], 100)).toEqual([]);
+  });
+
+  it("el peor es el del mediodía, y se avisa aunque cambie de zona", () => {
+    const avisos = avisosDeSaltos([salto({ mismoDia: true, cambiaDeZona: true })], 100);
+    expect(avisos[0]).toMatch(/el mismo día/);
+  });
+});
+
+describe("costo", () => {
+  const sitios = [
+    sitio("A", "Lejos", -30.5, -58.1),
+    sitio("B", "Lejos", -30.6, -58.1),
+  ];
+  const base = () => DEPOSITO;
+
+  it("suma la ida y la vuelta aunque no haya traslados en el medio", () => {
+    const visitas = [visita("A", "2027-03-01")];
+    const costo = costoDe({ visitas, estadias: [] }, sitios, base, 100);
+    expect(saltosDe({ visitas }, sitios)).toEqual([]);
+    expect(costo.kmDeViaje).toBeGreaterThan(800);
+    expect(costo.jornadas).toBe(1);
+  });
+
+  it("una permanencia de tres días son tres jornadas", () => {
+    const visitas = [{ ...visita("A", "2027-03-01", "2027-03-03"), dias: 3 }];
+    expect(costoDe({ visitas, estadias: [] }, sitios, base, 100).jornadas).toBe(3);
+  });
+
+  it("cuatro días de permanencia lejos son tres noches", () => {
+    const visitas = [visita("A", "2027-03-01"), visita("B", "2027-03-04")];
+    const estadias = estadiasDe({ visitas }, sitios, base);
+    expect(costoDe({ visitas, estadias }, sitios, base, 100).nochesFuera).toBe(3);
+  });
+
+  it("una zona cercana no genera noches: se vuelve a dormir a casa", () => {
+    const visitas = [visita("A", "2027-03-01"), visita("B", "2027-03-04")];
+    const estadias = estadiasDe({ visitas }, sitios, base);
+    expect(costoDe({ visitas, estadias }, sitios, base, 10_000).nochesFuera).toBe(0);
+  });
 });
 
 describe("estadías", () => {
@@ -155,26 +272,26 @@ describe("avisos de viaje", () => {
   });
 
   it("avisa de una estadía corta en una zona lejana", () => {
-    const avisos = avisosDeViaje([estadia()], 30, 120);
+    const avisos = avisosDeViaje([estadia()], () => 30, 120);
     expect(avisos).toHaveLength(1);
     expect(avisos[0]).toMatch(/2 día/);
     expect(avisos[0]).toMatch(/480 km/);
   });
 
   it("no se queja de una estadía corta en una zona cercana", () => {
-    expect(avisosDeViaje([estadia({ kmDesdeLaBase: 15 })], 30, 120)).toEqual([]);
+    expect(avisosDeViaje([estadia({ kmDesdeLaBase: 15 })], () => 30, 120)).toEqual([]);
   });
 
   it("no se queja de una estadía larga", () => {
     expect(
-      avisosDeViaje([estadia({ hasta: "2027-03-31", diasCorridos: 31 })], 30, 120),
+      avisosDeViaje([estadia({ hasta: "2027-03-31", diasCorridos: 31 })], () => 30, 120),
     ).toEqual([]);
   });
 
   it("volver dos veces a la misma zona lejana es el aviso más fuerte", () => {
     const avisos = avisosDeViaje(
       [estadia(), estadia({ desde: "2027-03-20", hasta: "2027-03-22" })],
-      30,
+      () => 30,
       120,
     );
     expect(avisos).toHaveLength(1);
@@ -182,6 +299,6 @@ describe("avisos de viaje", () => {
   });
 
   it("sin estadías no dice nada", () => {
-    expect(avisosDeViaje([], 30, 120)).toEqual([]);
+    expect(avisosDeViaje([], () => 30, 120)).toEqual([]);
   });
 });

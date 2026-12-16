@@ -187,16 +187,33 @@ export function puedenCompartirDia(
   b: Sitio,
   escala: Escala,
   hoy?: string,
+  turnos: TurnosDe = (s) => s.abre,
 ): boolean {
   const ca = estimarCarga(a, escala, hoy);
   const cb = estimarCarga(b, escala, hoy);
   if (!ca.comparteDia || !cb.comparteDia || ca.dias !== 1 || cb.dias !== 1) return false;
-  return repartoDeTurnos(a, b) !== null;
+  return repartoDeTurnos(a, b, turnos) !== null;
 }
 
+/**
+ * En qué turnos se puede entrar a un sitio.
+ *
+ * Por defecto, los que el sitio abre. Quien planifica puede recortarlos más: una
+ * cuadrilla que hace las obras a la mañana y los mantenimientos a la tarde deja
+ * un solo turno posible por trabajo, aunque el edificio esté abierto todo el día
+ * (ver `Tecnico.turnoPorTipo`).
+ */
+export type TurnosDe = (sitio: Sitio) => readonly ("mañana" | "tarde")[];
+
 /** Quién va a la mañana y quién a la tarde, o `null` si no hay forma. */
-export function repartoDeTurnos(a: Sitio, b: Sitio): { mañana: Sitio; tarde: Sitio } | null {
-  if (a.abre.includes("mañana") && b.abre.includes("tarde")) return { mañana: a, tarde: b };
-  if (b.abre.includes("mañana") && a.abre.includes("tarde")) return { mañana: b, tarde: a };
+export function repartoDeTurnos(
+  a: Sitio,
+  b: Sitio,
+  turnos: TurnosDe = (s) => s.abre,
+): { mañana: Sitio; tarde: Sitio } | null {
+  const ta = turnos(a);
+  const tb = turnos(b);
+  if (ta.includes("mañana") && tb.includes("tarde")) return { mañana: a, tarde: b };
+  if (tb.includes("mañana") && ta.includes("tarde")) return { mañana: b, tarde: a };
   return null;
 }
