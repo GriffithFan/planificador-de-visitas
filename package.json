@@ -1,0 +1,24 @@
+{
+  "name": "planificador-de-visitas",
+  "version": "0.1.0",
+  "description": "Reparte trabajos de campo entre personas y dias habiles respetando las reglas de la operacion, y valida el resultado contra 12 invariantes.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "demo": "tsx src/cli.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "type-check": "tsc --noEmit",
+    "lint": "eslint src tests --max-warnings 0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "@types/node": "^22.10.2",
+    "eslint": "^9.17.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.1",
+    "vitest": "^2.1.8"
+  }
+}
