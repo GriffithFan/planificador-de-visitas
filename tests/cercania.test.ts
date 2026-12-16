@@ -2,11 +2,17 @@ import { describe, expect, it } from "vitest";
 import type { Sitio } from "../src/dominio/tipos.js";
 import { distanciaKm, emparejarPorCercania } from "../src/reglas/cercania.js";
 
-const en = (id: string, lat: number, lon: number): Sitio => ({
+const en = (
+  id: string,
+  lat: number,
+  lon: number,
+  abre: readonly ("mañana" | "tarde")[] = ["mañana", "tarde"],
+): Sitio => ({
   id,
   nombre: id,
   zona: "Z",
   equipos: 1,
+  abre,
   lat,
   lon,
   tipo: "mantenimiento",
@@ -83,5 +89,34 @@ describe("emparejar por cercanía", () => {
     const { pares } = emparejarPorCercania(sitios, 2);
     const claves = pares.map((p) => p.map((s) => s.id).sort().join("-")).sort();
     expect(claves).toEqual(["A-B", "C-D"]);
+  });
+});
+
+describe("el filtro de compatibilidad", () => {
+  it("descarta parejas imposibles aunque sean las más cercanas", () => {
+    // A y B están pegados pero los dos abren sólo a la mañana: no hay forma de
+    // meterlos en un mismo día. El par tiene que salir con C, que es el lejano.
+    const sitios = [
+      en("A", -31.0, -59.0, ["mañana"]),
+      en("B", -31.01, -59.0, ["mañana"]),
+      en("C", -34.0, -62.0, ["tarde"]),
+    ];
+    const { pares } = emparejarPorCercania(sitios, 1, (a, b) =>
+      a.abre.some((t) => !b.abre.includes(t)),
+    );
+    expect(pares[0]!.map((s) => s.id).sort()).not.toEqual(["A", "B"]);
+  });
+
+  it("devuelve menos pares que los pedidos si el filtro no deja armarlos", () => {
+    // Una zona entera de turno mañana: están los cuatro cerca y no hay un solo par.
+    const sitios = [
+      en("A", -31.0, -59.0, ["mañana"]),
+      en("B", -31.1, -59.0, ["mañana"]),
+      en("C", -31.2, -59.0, ["mañana"]),
+      en("D", -31.3, -59.0, ["mañana"]),
+    ];
+    const { pares, solos } = emparejarPorCercania(sitios, 2, () => false);
+    expect(pares).toEqual([]);
+    expect(solos).toHaveLength(4);
   });
 });

@@ -2,19 +2,34 @@
  * El motor.
  *
  * El problema, en una línea: meter N trabajos de duración variable en M días
- * hábiles, con una sola persona por tipo de trabajo, sin que nada cruce un fin
- * de semana y agrupando por cercanía lo que vaya junto.
+ * hábiles, con las personas que ya tienen asignado cada territorio, sin que nada
+ * cruce un fin de semana, agrupando por cercanía lo que vaya junto y haciendo
+ * que cada persona se quede en una zona el mayor tiempo seguido posible.
  *
  * La forma del algoritmo
  * ----------------------
- * No es una búsqueda ni un solver. Es un reparto en cuatro pasos, y cada paso
- * decide algo que el siguiente ya da por hecho:
+ * No es una búsqueda ni un solver. Es un reparto en pasos, y cada paso decide
+ * algo que el siguiente ya da por hecho:
  *
- *   1. Cuánto dura cada trabajo        → la escala (`reglas/escala.ts`)
- *   2. Cuántos días tienen que llevar  → aritmética: los días no alcanzan, así
- *      dos trabajos                       que la diferencia se cubre doblando
- *   3. Qué dos trabajos van juntos     → el par más cercano dentro de la zona
- *   4. En qué día cae cada bloque      → recorrido sobre los días hábiles
+ *   1. Cuánto trabajo tiene cada sitio       → `reglas/carga.ts`
+ *   2. Quién atiende cada zona               → `reglas/territorio.ts`: es un dato
+ *   3. Cuántos días hay que doblar           → aritmética: los días no alcanzan,
+ *                                               así que la diferencia se cubre
+ *                                               poniendo dos sitios en un día
+ *   4. Qué dos sitios van juntos             → el par más cercano de la zona,
+ *                                               entre los de turnos compatibles
+ *   5. En qué día cae cada bloque            → recorrido sobre los días hábiles,
+ *                                               **zona por zona**, sin volver
+ *   6. Lo que no entró, otra vez             → segunda pasada sobre los días que
+ *                                               todavía admiten compañía
+ *
+ * Por qué zona por zona
+ * ---------------------
+ * Es la decisión que define el plan. Si los bloques se ordenan sólo por fecha,
+ * el calendario sale impecable y la persona termina yendo tres veces a la misma
+ * zona en el mes. Recorriendo zona por zona, de la más lejana a la más cercana,
+ * cada paso por una zona es uno solo y lo más largo posible: eso es lo que
+ * convierte un hotel por noche en un alquiler por mes.
  *
  * Por qué no un solver
  * --------------------
@@ -32,226 +47,382 @@ import type {
   Escala,
   Pedido,
   Plan,
+  Preferencias,
+  Punto,
   Sitio,
   Tecnico,
+  TipoDeTrabajo,
   Turno,
   Visita,
 } from "../dominio/tipos.js";
 import { diasDePermanencia, diasHabiles } from "../reglas/calendario.js";
-import { comparteDia, duracionEnDias, validarEscala } from "../reglas/escala.js";
+import type { Carga } from "../reglas/carga.js";
+import { estimarCarga, repartoDeTurnos, validarEscala } from "../reglas/carga.js";
 import { emparejarPorCercania } from "../reglas/cercania.js";
+import {
+  avisosDeViaje,
+  duenoDeCadaZona,
+  estadiasDe,
+  kmPorZona,
+  ordenDeRecorrido,
+} from "../reglas/territorio.js";
+
+/**
+ * Lo que se busca cuando el calendario deja margen.
+ *
+ * Un mes corrido es el objetivo porque es la unidad en la que se alquila; por
+ * debajo de eso se paga por noche. Los 120 km son el punto donde ir y volver en
+ * el día deja de tener sentido: son unas tres horas de manejo por jornada, que
+ * se le restan al trabajo.
+ */
+export const PREFERENCIAS: Preferencias = {
+  estadiaMinimaEnDias: 30,
+  kmQueJustificanQuedarse: 120,
+};
 
 /** Un bloque es lo que ocupa un tramo del calendario: uno o dos sitios, uno o más días. */
 interface Bloque {
+  /** Si son dos, en orden de turno: el primero va a la mañana. */
   sitios: Sitio[];
   dias: number;
   zona: string;
 }
 
+interface Colocado {
+  bloque: Bloque;
+  desde: string;
+  hasta: string;
+}
+
+interface SinUbicar {
+  sitioId: string;
+  motivo: string;
+}
+
 export function planificar(pedido: Pedido): Plan {
-  const { sitios, tecnicos, ventana, escalas } = pedido;
+  const { sitios, tecnicos, ventana, escalas, deposito } = pedido;
   for (const e of Object.values(escalas)) validarEscala(e as Escala);
 
-  const habiles = diasHabiles(ventana.desde, ventana.hasta, ventana.feriados);
-  const visitas: Visita[] = [];
-  const sinUbicar: { sitioId: string; motivo: string }[] = [];
-
   const duplicados = sitios.map((s) => s.id).filter((id, i, a) => a.indexOf(id) !== i);
-  if (duplicados.length) {
+  if (duplicados.length > 0) {
     throw new Error(`hay sitios con el mismo id: ${[...new Set(duplicados)].join(", ")}`);
   }
 
-  // Cada tipo de trabajo se planifica por separado porque lo hace otra persona.
-  // Esto es lo que permite que dos tipos ocupen el MISMO día sin pisarse: son
-  // dos agendas, no una.
-  const tipos = [...new Set(sitios.map((s) => s.tipo))];
-  for (const tipo of tipos) {
-    const delTipo = sitios.filter((s) => s.tipo === tipo);
-    const tecnico = tecnicos.find((t) => t.hace.includes(tipo));
-    if (!tecnico) {
-      for (const s of delTipo) {
-        sinUbicar.push({ sitioId: s.id, motivo: `nadie hace trabajos de tipo "${tipo}"` });
+  const habiles = diasHabiles(ventana.desde, ventana.hasta, ventana.feriados);
+  const pref: Preferencias = { ...PREFERENCIAS, ...pedido.preferencias };
+  const baseDe = (tecnicoId: string): Punto =>
+    tecnicos.find((t) => t.id === tecnicoId)?.base ?? deposito;
+
+  const visitas: Visita[] = [];
+  const sinUbicar: SinUbicar[] = [];
+
+  // Paso 1. La carga de cada sitio, estimada contra el inicio de la ventana: una
+  // medición de red sirve para planificar marzo si se hizo en marzo.
+  const carga = new Map<string, Carga>();
+  const planificables: Sitio[] = [];
+  for (const s of sitios) {
+    if (s.abre.length === 0) {
+      sinUbicar.push({ sitioId: s.id, motivo: "no abre en ningún turno" });
+      continue;
+    }
+    carga.set(s.id, estimarCarga(s, escalas[s.tipo], ventana.desde));
+    planificables.push(s);
+  }
+
+  // Paso 2. El territorio es un dato, no una decisión del plan.
+  const { dueno, huerfanas } = duenoDeCadaZona(planificables, tecnicos);
+  for (const zona of huerfanas) {
+    for (const s of planificables.filter((x) => x.zona === zona)) {
+      sinUbicar.push({ sitioId: s.id, motivo: `ningún técnico tiene la zona "${zona}"` });
+    }
+  }
+
+  // Un solo dueño por (zona, tipo de trabajo). Partir una zona entre dos personas
+  // sería repartir mejor la carga y pagar dos viajes para cubrirla.
+  const suyos = new Map<string, Sitio[]>(tecnicos.map((t) => [t.id, []]));
+  const diasAsignados = new Map<string, number>(tecnicos.map((t) => [t.id, 0]));
+  for (const { zona, tipo, sitios: grupo } of gruposDeTrabajo(planificables, huerfanas)) {
+    const candidatos = (dueno.get(zona) ?? []).filter((t) => t.hace.includes(tipo));
+    if (candidatos.length === 0) {
+      for (const s of grupo) {
+        sinUbicar.push({
+          sitioId: s.id,
+          motivo: `nadie de la zona "${zona}" hace trabajos de tipo "${tipo}"`,
+        });
       }
       continue;
     }
-    const r = planificarTipo(delTipo, tecnico, habiles, escalas[tipo]);
+    // Entre los que pueden, el que menos días lleva encima. Es un reparto por
+    // carga, no por cantidad: diez mantenimientos chicos no pesan como dos
+    // renovaciones. El desempate por id deja el plan determinista.
+    const elegido = candidatos.reduce((mejor, t) =>
+      diasAsignados.get(t.id)! < diasAsignados.get(mejor.id)! ? t : mejor,
+    );
+    suyos.get(elegido.id)!.push(...grupo);
+    diasAsignados.set(
+      elegido.id,
+      diasAsignados.get(elegido.id)! + grupo.reduce((n, s) => n + carga.get(s.id)!.dias, 0),
+    );
+  }
+
+  for (const tecnico of [...tecnicos].sort((a, b) => a.id.localeCompare(b.id))) {
+    const mios = suyos.get(tecnico.id) ?? [];
+    if (mios.length === 0) continue;
+    const r = planificarTecnico(mios, tecnico, habiles, carga, baseDe(tecnico.id));
     visitas.push(...r.visitas);
     sinUbicar.push(...r.sinUbicar);
   }
 
-  visitas.sort((a, b) => a.desde.localeCompare(b.desde) || a.turno.localeCompare(b.turno));
-  return { visitas, sinUbicar };
+  visitas.sort(
+    (a, b) =>
+      a.desde.localeCompare(b.desde) ||
+      a.tecnicoId.localeCompare(b.tecnicoId) ||
+      ordenDeTurno(a.turno) - ordenDeTurno(b.turno) ||
+      a.sitioId.localeCompare(b.sitioId),
+  );
+  sinUbicar.sort((a, b) => a.sitioId.localeCompare(b.sitioId));
+
+  const estadias = estadiasDe({ visitas }, planificables, baseDe);
+  const avisos = [
+    ...avisosDeViaje(estadias, pref.estadiaMinimaEnDias, pref.kmQueJustificanQuedarse),
+    ...avisosDeCaudal(visitas, tecnicos, habiles),
+    ...avisosDeDiagnostico(planificables, carga),
+  ];
+
+  return { visitas, sinUbicar, estadias, avisos };
 }
 
-function planificarTipo(
+const ordenDeTurno = (t: Turno) => (t === "mañana" || t === "completo" ? 0 : 1);
+
+/** Los sitios agrupados por (zona, tipo), en orden estable. */
+function gruposDeTrabajo(
   sitios: readonly Sitio[],
+  huerfanas: readonly string[],
+): { zona: string; tipo: TipoDeTrabajo; sitios: Sitio[] }[] {
+  const sinDueno = new Set(huerfanas);
+  const grupos = new Map<string, { zona: string; tipo: TipoDeTrabajo; sitios: Sitio[] }>();
+  for (const s of sitios) {
+    if (sinDueno.has(s.zona)) continue;
+    const clave = `${s.zona}|${s.tipo}`;
+    const g = grupos.get(clave) ?? { zona: s.zona, tipo: s.tipo, sitios: [] };
+    g.sitios.push(s);
+    grupos.set(clave, g);
+  }
+  return [...grupos.values()].sort(
+    (a, b) => a.zona.localeCompare(b.zona) || a.tipo.localeCompare(b.tipo),
+  );
+}
+
+function planificarTecnico(
+  mios: readonly Sitio[],
   tecnico: Tecnico,
   habiles: readonly string[],
-  escala: Escala,
-): { visitas: Visita[]; sinUbicar: { sitioId: string; motivo: string }[] } {
-  const sinUbicar: { sitioId: string; motivo: string }[] = [];
+  carga: ReadonlyMap<string, Carga>,
+  base: Punto,
+): { visitas: Visita[]; sinUbicar: SinUbicar[] } {
+  const c = (s: Sitio): Carga => carga.get(s.id)!;
+  const comparte = (s: Sitio): boolean => c(s).comparteDia && c(s).dias === 1;
 
-  // Paso 1. Cada sitio sabe cuánto dura y si tolera compañía.
-  const solos = sitios.filter((s) => !comparteDia(s, escala));
-  const compartibles = sitios.filter((s) => comparteDia(s, escala));
-  const diasDeLosSolos = solos.reduce((n, s) => n + duracionEnDias(s, escala), 0);
-
-  // Paso 2. Los que no comparten se llevan sus días enteros; lo que sobra es
-  // para los demás. Si quedan menos días que sitios, la diferencia se cubre
-  // poniendo dos por día — uno a la mañana y otro a la tarde.
-  // Puede dar negativo: los trabajos de jornada entera solos piden más días de
-  // los que hay. No es motivo para descartar nada todavía — significa que no va
-  // a sobrar lugar para los demás, y de quién queda afuera se encarga el paso 5,
-  // que mira el calendario. Antes esto devolvía el tipo entero sin ubicar y
-  // dejaba la agenda de esa persona vacía de punta a punta.
-  const diasLibres = Math.max(0, habiles.length - diasDeLosSolos);
-
-  // Cuántos días tienen que llevar dos trabajos, capado por lo que físicamente
-  // se puede emparejar. Si ni doblando todos alcanza, acá NO se descarta nada:
-  // esta cuenta no sabe dónde caen los fines de semana, así que decidir con ella
-  // quién queda afuera es decidir con información incompleta. Los que sobren
-  // salen recién en el paso 5, después de mirar el calendario de verdad.
-  const aUbicar = compartibles;
-  const aCompartir = Math.min(
-    Math.max(0, aUbicar.length - diasLibres),
-    Math.floor(aUbicar.length / 2),
+  // Paso 3. Cuántos días piden los trabajos si nadie compartiera, contra los que
+  // hay. Cada par que se arma ahorra exactamente un día, así que el déficit dice
+  // cuántos pares hacen falta — ni uno más, porque juntar dos sitios que podían
+  // ir solos es apurar un trabajo sin motivo.
+  const km = kmPorZona(mios, base);
+  const zonas = ordenDeRecorrido([...new Set(mios.map((s) => s.zona))], km);
+  const demanda = mios.reduce((n, s) => n + c(s).dias, 0);
+  const compartiblesPorZona = new Map(
+    zonas.map((z) => [z, mios.filter((s) => s.zona === z && comparte(s)).length]),
   );
-
-  // Paso 3. Los pares se reparten entre zonas en proporción a lo que cada una
-  // aporta, sin que ninguna pase de la mitad de los suyos. Repartir a ojo
-  // funciona hasta que cambian los tamaños y entonces falla en silencio.
-  const zonas = [...new Set(sitios.map((s) => s.zona))].sort();
   const paresPorZona = repartirPares(
-    new Map(zonas.map((z) => [z, aUbicar.filter((s) => s.zona === z).length])),
-    aCompartir,
+    compartiblesPorZona,
+    Math.max(0, demanda - habiles.length),
   );
 
-  const bloques: Bloque[] = [];
+  // Pasos 4 y 5. Zona por zona, de la más lejana a la más cercana, avanzando
+  // sobre el calendario sin volver atrás: así cada zona ocupa un tramo corrido y
+  // no se puede colar un segundo viaje.
+  const colocados: Colocado[] = [];
+  const sobrantes: Bloque[] = [];
+  let pos = 0;
   for (const zona of zonas) {
-    const propios = {
-      solos: solos.filter((s) => s.zona === zona),
-      compartibles: aUbicar.filter((s) => s.zona === zona),
-    };
-    const deZona: Bloque[] = propios.solos.map((s) => ({
-      sitios: [s],
-      dias: duracionEnDias(s, escala),
-      zona,
-    }));
-    const { pares, solos: sueltos } = emparejarPorCercania(
-      propios.compartibles,
+    const bloques = armarBloques(
+      mios.filter((s) => s.zona === zona),
+      c,
+      comparte,
       paresPorZona.get(zona) ?? 0,
     );
-    for (const par of pares) deZona.push({ sitios: [...par], dias: 1, zona });
-    for (const s of sueltos) deZona.push({ sitios: [s], dias: 1, zona });
-
-    // Dentro de la zona el orden es por id, para que la planilla se lea de
-    // corrido y dos corridas con los mismos datos den el mismo plan.
-    deZona.sort((a, b) => menorId(a).localeCompare(menorId(b)));
-    bloques.push(...deZona);
+    const r = colocarZona(bloques, habiles, pos);
+    colocados.push(...r.colocados);
+    sobrantes.push(...r.sobrantes);
+    pos = r.pos;
   }
 
-  // Paso 4. Los bloques caen sobre los días hábiles.
-  const { colocados, sobrantes } = colocarEnElCalendario(bloques, habiles);
-
-  // Paso 5. Lo que no entró se intenta de nuevo contra los huecos que quedaron.
-  //
-  // Hace falta porque el paso 2 calcula la capacidad con una división, y la
-  // división no sabe de fines de semana: si un bloque de dos días no entró antes
-  // de un viernes, ese viernes quedó libre y la cuenta se corrió. Antes de
-  // declarar que algo no entra, se mira el calendario de verdad.
-  const quedanAfuera = rellenarHuecos(colocados, sobrantes, habiles, escala);
+  // Paso 6. Lo que no entró se intenta una vez más contra los días que todavía
+  // admiten compañía. Hace falta porque el paso 3 reparte los pares con una
+  // división, y la división no sabe qué parejas tienen turnos compatibles: una
+  // zona puede recibir tres pares y poder armar dos.
+  const afuera = rellenarHuecos(colocados, sobrantes, comparte);
 
   const visitas: Visita[] = [];
   for (const { bloque, desde, hasta } of colocados) {
     bloque.sitios.forEach((s, n) => {
-      const turno: Turno = bloque.sitios.length === 1 ? "completo" : n === 0 ? "mañana" : "tarde";
       visitas.push({
         sitioId: s.id,
         tecnicoId: tecnico.id,
         desde,
         hasta,
         dias: bloque.dias,
-        turno,
+        turno: turnoDe(bloque, n),
+        porQue: c(s).porQue,
       });
     });
   }
-  for (const b of quedanAfuera) {
+
+  const sinUbicar: SinUbicar[] = [];
+  for (const b of afuera) {
     for (const s of b.sitios) {
-      sinUbicar.push({ sitioId: s.id, motivo: "no entra: no quedan días hábiles con lugar" });
+      sinUbicar.push({
+        sitioId: s.id,
+        motivo: `no entra: la ventana se llenó antes de cubrir la zona "${b.zona}"`,
+      });
     }
   }
-
   return { visitas, sinUbicar };
 }
 
 /**
- * Segunda pasada: mete los bloques sobrantes en los huecos que dejó la primera.
+ * El turno de un sitio dentro de su bloque.
  *
- * Dos clases de hueco, en este orden:
- *
- *   1. Días enteramente libres, donde entra un bloque corrido de esa duración.
- *   2. Días con un solo ocupante que todavía admite compañía, si el sobrante
- *      también la admite y es de la misma zona.
- *
- * Modifica `colocados` agregando lo que ubica. Devuelve lo que de verdad no entró.
+ * Si van dos, uno a la mañana y otro a la tarde — el orden lo fijó
+ * `repartoDeTurnos` al armar el par. Si va uno solo ocupa el día entero, salvo
+ * que el sitio abra en un solo turno: entonces la otra mitad del día está
+ * cerrada y decirlo "completo" sería mentir sobre lo que pasa esa tarde.
  */
-function rellenarHuecos(
-  colocados: { bloque: Bloque; desde: string; hasta: string }[],
-  sobrantes: readonly Bloque[],
-  habiles: readonly string[],
-  escala: Escala,
+function turnoDe(bloque: Bloque, n: number): Turno {
+  if (bloque.sitios.length === 2) return n === 0 ? "mañana" : "tarde";
+  const s = bloque.sitios[0]!;
+  return s.abre.length >= 2 ? "completo" : s.abre[0]!;
+}
+
+/** Los bloques de una zona: los que ocupan el día solos, los pares, y los sueltos. */
+function armarBloques(
+  deLaZona: readonly Sitio[],
+  c: (s: Sitio) => Carga,
+  comparte: (s: Sitio) => boolean,
+  pares: number,
 ): Bloque[] {
-  const ocupacion = new Map<string, Bloque[]>();
-  const anotar = (b: Bloque, desde: string, hasta: string) => {
-    for (const d of diasDePermanencia(desde, hasta)) {
-      ocupacion.set(d, [...(ocupacion.get(d) ?? []), b]);
-    }
-  };
-  for (const c of colocados) anotar(c.bloque, c.desde, c.hasta);
+  const zona = deLaZona[0]?.zona ?? "";
+  const compartibles = deLaZona.filter(comparte);
+  const bloques: Bloque[] = deLaZona
+    .filter((s) => !comparte(s))
+    .map((s) => ({ sitios: [s], dias: c(s).dias, zona }));
 
-  const afuera: Bloque[] = [];
-  for (const b of sobrantes) {
-    let ubicado = false;
-
-    for (let i = 0; i + b.dias <= habiles.length && !ubicado; i++) {
-      const desde = habiles[i]!;
-      const hasta = habiles[i + b.dias - 1]!;
-      if (diasDePermanencia(desde, hasta).length !== b.dias) continue; // cruzaría el finde
-      const tramo = diasDePermanencia(desde, hasta);
-
-      if (tramo.every((d) => (ocupacion.get(d) ?? []).length === 0)) {
-        colocados.push({ bloque: b, desde, hasta });
-        anotar(b, desde, hasta);
-        ubicado = true;
-        break;
-      }
-
-      // Compartir el día sólo tiene sentido para un bloque de un día con un
-      // único sitio: dos pares no entran en una jornada.
-      if (b.dias !== 1 || b.sitios.length !== 1) continue;
-      const suyo = b.sitios[0]!;
-      if (!comparteDia(suyo, escala)) continue;
-      const presentes = ocupacion.get(desde) ?? [];
-      const solo = presentes.length === 1 ? presentes[0]! : null;
-      if (
-        solo &&
-        solo.dias === 1 &&
-        solo.sitios.length === 1 &&
-        solo.zona === b.zona &&
-        comparteDia(solo.sitios[0]!, escala)
-      ) {
-        // Se funden en un bloque de dos: el que ya estaba va a la mañana.
-        solo.sitios.push(suyo);
-        ubicado = true;
-      }
-    }
-
-    if (!ubicado) afuera.push(b);
+  const { pares: juntos, solos } = emparejarPorCercania(
+    compartibles,
+    Math.min(pares, Math.floor(compartibles.length / 2)),
+    (a, b) => repartoDeTurnos(a, b) !== null,
+  );
+  for (const [a, b] of juntos) {
+    const turnos = repartoDeTurnos(a, b)!;
+    bloques.push({ sitios: [turnos.mañana, turnos.tarde], dias: 1, zona });
   }
-  return afuera;
+  for (const s of solos) bloques.push({ sitios: [s], dias: 1, zona });
+
+  // Dentro de la zona el orden es por id, para que la planilla se lea de corrido
+  // y dos corridas con los mismos datos den el mismo plan.
+  bloques.sort((a, b) => menorId(a).localeCompare(menorId(b)));
+  return bloques;
 }
 
 const menorId = (b: Bloque) => b.sitios.map((s) => s.id).sort()[0]!;
+
+/**
+ * Pone los bloques de UNA zona en días hábiles seguidos, arrancando en `desdePos`.
+ *
+ * El problema es que un bloque de varios días no entra en cualquier lado: tres
+ * días sólo arrancan lunes, martes o miércoles, porque empezando un jueves la
+ * permanencia se come el fin de semana. En el papel serían tres días hábiles; en
+ * la realidad, cinco de hotel y de viáticos.
+ *
+ * La salida es un *first fit*: en cada día se intenta el primer bloque pendiente
+ * y, si no entra porque es largo y el fin de semana está cerca, se busca otro de
+ * la zona que sí quepa. Así el hueco previo al fin de semana se llena con
+ * trabajos cortos y el largo arranca el lunes. Si no hay nada que entre, el día
+ * queda libre: un viernes suelto con sólo trabajos de dos días pendientes no
+ * tiene relleno posible, y el plan lo refleja en vez de forzarlo.
+ *
+ * Devuelve dónde quedó el calendario, para que la zona siguiente siga de ahí.
+ */
+function colocarZona(
+  bloques: readonly Bloque[],
+  habiles: readonly string[],
+  desdePos: number,
+): { colocados: Colocado[]; sobrantes: Bloque[]; pos: number } {
+  const entra = (pos: number, dias: number): boolean => {
+    const desde = habiles[pos];
+    const hasta = habiles[pos + dias - 1];
+    if (desde === undefined || hasta === undefined) return false;
+    return diasDePermanencia(desde, hasta).length === dias;
+  };
+
+  const pendientes = [...bloques];
+  const colocados: Colocado[] = [];
+  let pos = desdePos;
+
+  while (pos < habiles.length && pendientes.length > 0) {
+    let elegido = entra(pos, pendientes[0]!.dias) ? 0 : -1;
+    if (elegido === -1) elegido = pendientes.findIndex((b) => entra(pos, b.dias));
+    if (elegido === -1) {
+      pos++; // nada de esta zona entra hoy: el día queda libre
+      continue;
+    }
+    const bloque = pendientes.splice(elegido, 1)[0]!;
+    colocados.push({ bloque, desde: habiles[pos]!, hasta: habiles[pos + bloque.dias - 1]! });
+    pos += bloque.dias;
+  }
+
+  return { colocados, sobrantes: pendientes, pos };
+}
+
+/**
+ * Segunda pasada: funde los sobrantes con días que todavía admiten compañía.
+ *
+ * Sólo sirve para un sobrante que tolere compañía, y sólo contra un día ocupado
+ * por un único sitio de la MISMA zona que también la tolere y con el que los
+ * turnos cierren. Dos pares no entran en una jornada; el que llena la jornada no
+ * deja lugar aunque el día figure con un solo nombre; y juntar dos zonas en un
+ * día obliga a cruzar la provincia a la hora del almuerzo.
+ *
+ * Modifica `colocados` fundiendo lo que ubica. Devuelve lo que de verdad no entró.
+ */
+function rellenarHuecos(
+  colocados: Colocado[],
+  sobrantes: readonly Bloque[],
+  comparte: (s: Sitio) => boolean,
+): Bloque[] {
+  const afuera: Bloque[] = [];
+  for (const b of sobrantes) {
+    const suyo = b.sitios[0];
+    if (b.sitios.length !== 1 || suyo === undefined || !comparte(suyo)) {
+      afuera.push(b);
+      continue;
+    }
+    const hueco = colocados.find(
+      (cl) =>
+        cl.bloque.sitios.length === 1 &&
+        cl.bloque.zona === b.zona &&
+        comparte(cl.bloque.sitios[0]!) &&
+        repartoDeTurnos(cl.bloque.sitios[0]!, suyo) !== null,
+    );
+    if (hueco === undefined) {
+      afuera.push(b);
+      continue;
+    }
+    const turnos = repartoDeTurnos(hueco.bloque.sitios[0]!, suyo)!;
+    hueco.bloque.sitios = [turnos.mañana, turnos.tarde];
+  }
+  return afuera;
+}
 
 /**
  * Reparte `total` pares entre zonas, proporcional a lo que cada una aporta.
@@ -292,53 +463,42 @@ export function repartirPares(
 }
 
 /**
- * Pone cada bloque en un tramo de días hábiles seguidos del calendario.
+ * Los días hábiles que cada persona termina sin trabajo.
  *
- * El problema es que un bloque de varios días no entra en cualquier lado: tres
- * días sólo arrancan lunes, martes o miércoles, porque empezando un jueves la
- * permanencia se come el fin de semana. En el papel serían tres días hábiles; en
- * la realidad, cinco de hotel y de viáticos.
- *
- * La salida es un *first fit* con una preferencia: en cada día se intenta el
- * primer bloque pendiente, para no romper el orden de lectura por zona. Si ese
- * no entra —porque es largo y el fin de semana está cerca— se busca un bloque
- * posterior que sí quepa, prefiriendo uno de la misma zona. Así el hueco previo
- * al fin de semana se llena con trabajos cortos y el largo arranca el lunes.
- *
- * Si no hay nada que entre, el día queda libre. Eso puede pasar de verdad: un
- * viernes suelto con sólo trabajos de dos días pendientes no tiene relleno
- * posible. El plan lo refleja en vez de forzar algo que no se puede hacer.
+ * Es la otra mitad del problema del volumen. Si la zona da poco, la persona no
+ * completa la semana y el viaje se paga igual: el aviso existe para que quien
+ * arma el pedido sepa que hay ritmo disponible y pueda sumarle lo que tenga
+ * pendiente, en vez de descubrirlo cuando la persona llama preguntando qué hace.
  */
-function colocarEnElCalendario(
-  bloques: readonly Bloque[],
+function avisosDeCaudal(
+  visitas: readonly Visita[],
+  tecnicos: readonly Tecnico[],
   habiles: readonly string[],
-): { colocados: { bloque: Bloque; desde: string; hasta: string }[]; sobrantes: Bloque[] } {
-  const entra = (pos: number, dias: number): boolean => {
-    const desde = habiles[pos];
-    const hasta = habiles[pos + dias - 1];
-    if (desde === undefined || hasta === undefined) return false;
-    return diasDePermanencia(desde, hasta).length === dias;
-  };
-
-  const pendientes = [...bloques];
-  const colocados: { bloque: Bloque; desde: string; hasta: string }[] = [];
-  let pos = 0;
-
-  while (pos < habiles.length && pendientes.length > 0) {
-    let elegido = entra(pos, pendientes[0]!.dias) ? 0 : -1;
-    if (elegido === -1) {
-      const zona = pendientes[0]!.zona;
-      elegido = pendientes.findIndex((b) => b.zona === zona && entra(pos, b.dias));
-      if (elegido === -1) elegido = pendientes.findIndex((b) => entra(pos, b.dias));
-    }
-    if (elegido === -1) {
-      pos++; // nada entra hoy: el día queda libre
-      continue;
-    }
-    const bloque = pendientes.splice(elegido, 1)[0]!;
-    colocados.push({ bloque, desde: habiles[pos]!, hasta: habiles[pos + bloque.dias - 1]! });
-    pos += bloque.dias;
+): string[] {
+  const avisos: string[] = [];
+  for (const t of [...tecnicos].sort((a, b) => a.id.localeCompare(b.id))) {
+    const suyas = visitas.filter((v) => v.tecnicoId === t.id);
+    if (suyas.length === 0) continue;
+    const ocupados = new Set(suyas.flatMap((v) => diasDePermanencia(v.desde, v.hasta)));
+    const libres = habiles.filter((d) => !ocupados.has(d)).length;
+    if (libres === 0) continue;
+    avisos.push(
+      `${t.id} termina con ${libres} de ${habiles.length} días hábiles sin trabajo: ` +
+        `hay ritmo para más caudal en ${t.zonas.join(", ")}`,
+    );
   }
+  return avisos;
+}
 
-  return { colocados, sobrantes: pendientes };
+/** Los sitios cuya duración se estimó sin un diagnóstico de red que se pudiera usar. */
+function avisosDeDiagnostico(
+  sitios: readonly Sitio[],
+  carga: ReadonlyMap<string, Carga>,
+): string[] {
+  const flojos = sitios.filter((s) => carga.get(s.id)?.diagnosticoConcluyente === false);
+  if (flojos.length === 0) return [];
+  return [
+    `${flojos.length} sitio(s) estimados sin un diagnóstico utilizable ` +
+      `(${flojos.map((s) => s.id).join(", ")}): la duración es un margen, no una medición`,
+  ];
 }
